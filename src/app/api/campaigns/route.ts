@@ -49,7 +49,8 @@ export async function GET(request: NextRequest) {
 
 /**
  * Spawn a pipeline worker as a completely detached child process.
- * Uses `bun run` which handles TypeScript natively.
+ * Runs on `npx tsx` (Node runtime — battle-tested with Prisma; bun crashed
+ * silently mid-run).
  * 
  * Key: We use detached mode + unref so the child process is completely
  * independent from the Next.js server. If the server restarts, the
@@ -82,10 +83,13 @@ function spawnPipelineWorker(campaignId: string, query: string, industry: string
 
   try {
     // Use spawn with direct argument array (no shell -c) to prevent command injection.
-    // Arguments are passed directly to bun without shell interpretation.
+    // Arguments are passed directly to tsx without shell interpretation.
+    // NOTE: runs on `npx tsx` (Node), NOT `bun run` — bun 1.3.14 crashes
+    // silently mid-Prisma-call in this worker; tsx is also what every other
+    // agentic script in the platform uses (see package.json agentic:*).
     const logFile = `/tmp/pipeline-${campaignId}.log`;
-    const child = spawn('bun', [
-      'run',
+    const child = spawn('npx', [
+      'tsx',
       'src/lib/workers/pipeline-worker.ts',
       campaignId,
       query,
@@ -100,7 +104,11 @@ function spawnPipelineWorker(campaignId: string, query: string, industry: string
       detached: true,
       env: {
         ...process.env,
-        DATABASE_URL: 'file:./db/custom.db',
+        // ABSOLUTE path — Prisma resolves relative sqlite paths against the
+        // schema directory (not the process cwd), so `file:./db/custom.db`
+        // made the worker crash with "Unable to open the database file"
+        // (Error code 14) the moment it touched the DB.
+        DATABASE_URL: 'file:/home/z/my-project/db/custom.db',
       },
       cwd: '/home/z/my-project',
     });

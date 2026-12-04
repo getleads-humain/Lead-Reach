@@ -467,9 +467,35 @@ async function main() {
 
     console.log(`[PipelineWorker] Found ${companies.length} companies (sources: [${channelsUsed.join(', ')}])`);
 
+    // ── SAVE-TIME DEDUP ──
+    // Skip companies whose normalized name or website origin already has a
+    // lead in this campaign — the LLM extraction can emit the same company
+    // twice from different channels ("Parrotdog Brewing" vs "Parrotdog
+    // Brewing Limited"), and re-running the pipeline must not duplicate
+    // existing leads either.
+    const normalizeName = (n: string) =>
+      n.toLowerCase().replace(/\b(limited|ltd|inc|llc|co|company|pty)\b/g, '').replace(/[^a-z0-9]/g, '');
+    const normalizeSite = (w: string) => {
+      try { return new URL(w.startsWith('http') ? w : `https://${w}`).hostname.replace(/^www\./, ''); }
+      catch { return ''; }
+    };
+    const existingLeads = await db.lead.findMany({
+      where: { campaignId },
+      select: { companyName: true, website: true },
+    });
+    const seenNames = new Set(existingLeads.map((l) => normalizeName(l.companyName || '')).filter(Boolean));
+    const seenSites = new Set(existingLeads.map((l) => normalizeSite(l.website || '')).filter(Boolean));
+    let dedupSkipped = 0;
+
     const createdLeads: string[] = [];
     for (const company of companies) {
       if (!company.companyName) continue;
+      const nameKey = normalizeName(String(company.companyName));
+      const siteKey = normalizeSite(String(company.website || ''));
+      if (nameKey && seenNames.has(nameKey)) { dedupSkipped++; continue; }
+      if (siteKey && seenSites.has(siteKey)) { dedupSkipped++; continue; }
+      if (nameKey) seenNames.add(nameKey);
+      if (siteKey) seenSites.add(siteKey);
       try {
         const lead = await db.lead.create({
           data: {
@@ -510,7 +536,7 @@ async function main() {
       where: { id: discoveryTask.id },
       data: { status: 'completed', output: JSON.stringify({ found: companies.length, leadsCreated: createdLeads.length, channels: channelsUsed }), completedAt: new Date(), progress: 100 },
     });
-    console.log(`[PipelineWorker] Discovery complete: ${createdLeads.length} leads created (REAL SEARCH)`);
+    console.log(`[PipelineWorker] Discovery complete: ${createdLeads.length} leads created (REAL SEARCH, ${dedupSkipped} duplicates skipped)`);
 
     // Stage 2: Data Enrichment (mark all as enriched with existing data)
     console.log('[PipelineWorker] Stage 2: Enrichment...');

@@ -1380,3 +1380,49 @@ Stage Summary:
 - Off-topic results are rejected by the keyword-relevance filter before ever becoming leads
 - Enrichment intent fixed — leads actually get enriched (research_url), with campaign keyword context
 - E2E verified: saffron campaign went from 100% junk (USDA, university rankings) to 100% saffron bulb suppliers
+
+---
+Task ID: 25
+Agent: Main Agent (Z.ai)
+Task: End-to-end audit of ALL workflows and pipelines (GitHub platform CI/CD, in-app pipelines, platform↔web integrations) — fix everything to industry-grade standards
+
+AUDIT SCOPE & FINDINGS (three layers):
+- Layer 1 (GitHub platform): 4 workflows audited (ci, codeql-analysis, agentic-evals, agentic-safety). Triggers/permissions/timeouts all correct (verified via YAML parse — an earlier "branches: ain, develop]" corruption suspicion was a display artifact: the Bash output pipeline eats "[m" sequences, and git -S matched the substring; the files were intact). REAL defect: ci.yml had continue-on-error on ALL three checks (lint, typecheck, build) — CI gated NOTHING.
+- Layer 2 (in-app pipelines): campaign SSE stream (healthy, Task 24 verified), autoRun pipeline worker (BROKEN — 3 defects), workforce OpsLoop (healthy: 92/112 done, 2 failure types), training pipeline (false-failure bug), search fallbacks (circuit-breaker silence issue, mcporter spawn retry noise), server lifecycle (orphaned next-server processes, next-start-on-standalone warning, spawn-build skipping the standalone asset sync).
+- Layer 3 (platform↔web): z-ai SDK web search gateway healthy; GitHub push pipeline DOWN (GITHUB_TOKEN lost in rollback — 357 commits queued, git_sync failing every cycle); Supabase auth healthy; mcporter binary absent.
+
+FIXES:
+1. CI EFFECTIVENESS (ci.yml + scripts/ci-ratchet.mjs + .github/baselines.json): build is now a HARD GATE; lint + typecheck run as RATCHET gates — they may report at most the committed baseline (tsc: 212, lint: 119 legacy errors) and FAIL on any NEW error; improvements print a reminder to lower the baseline. One-way ratchet: the debt can only shrink. Ratchet verified in both directions (PASS at baseline, FAIL at baseline-1).
+2. PIPELINE WORKER (autoRun path) — src/lib/workers/pipeline-worker.ts:
+   - Keyword dilution fixed: worker re-appended industry+location to the caller-built query (searchQuery = [query, industry, location].join(' ')) and ran industry-driven channel queries (LinkedIn: "${industry} ${location} company"; GitHub: "${industry} tool software") — the exact bug class Task 24 fixed in the stream route, still alive in this path. Now every channel runs the subject-driven query; sub-query discovery no longer re-appends location/industry.
+   - Keyword-relevance filter added (pre-extraction on raw results + post-extraction on extracted companies + on the DDG fallback) using the shared campaign-query.ts profile (subject resolved from the campaign record: searchKeywords → name → industry).
+   - EXTRACTION_PROMPT de-fabrication: "Include AT LEAST 5 companies if results contain any business-related content" → "Extract ONLY companies explicitly named with a real website URL; NEVER invent to reach a count".
+   - Save-time dedup: normalized company-name (strips Ltd/Limited/Inc/LLC/Company/Pty + non-alphanumerics) and website-origin dedup against existing campaign leads (LLM extraction emitted "Parrotdog Brewing Limited" AND "Parrotdog Brewing" as separate leads).
+   - Sub-query prompt now requires staying on-topic (same main keywords, different niche angle).
+3. WORKER RUNTIME (src/app/api/campaigns/route.ts): spawn changed bun → npx tsx (bun 1.3.14 crashed silently mid-Prisma-call; tsx is the platform standard for all agentic scripts) + DATABASE_URL changed to ABSOLUTE path (file:./db/custom.db made Prisma fail with "Error code 14: Unable to open the database file" — Prisma resolves relative sqlite paths against the schema dir; the worker path had NEVER worked end-to-end: the UI always used the SSE stream, so autoRun was silently dead).
+4. STREAM RESILIENCE (stream route): when searchWeb fails at infrastructure level (engines down/cooldown), the stream now (a) retries via the independent exaSearch chain (DDG-direct → Jina-DDG → SDK → Jina API — no shared cooldown state) before giving up, and (b) if that also fails, ends with an HONEST infrastructure error ("web search temporarily unavailable — no leads were invented to fill the gap, retry in a few minutes") instead of the misleading "No candidates found, try refining your query". AgentTask marked failed with the error. No fabricated leads, ever.
+5. TRAINING PIPELINE (training.ts + ops.ts): "agent completed the full curriculum" was returned as ok:false → OpsLoop reported the training job FAILED every 240s cycle for fully-trained agents (false incidents in health metrics). Now returns ok:true + skipped:true and the ops summary renders it as a skip.
+6. SEARCH HYGIENE (agent-reach-bridge.ts): mcporter binary availability cached after first ENOENT (was re-spawning + failing noisily on every exaSearch fallback pass).
+7. SERVER LIFECYCLE (scripts/spawn-server.js + scripts/spawn-build.js):
+   - spawn-server.js: kills the stale PID from /tmp/next-server.pid before spawning (TERM → 3s grace → KILL); runs the STANDALONE production server (node .next/standalone/server.js) instead of `next start`-on-standalone (removed the warning + uses the same artifact .zscripts/build.sh deploys); DATABASE_URL normalized to absolute; falls back to next start if standalone missing.
+   - spawn-build.js: now runs `npm run build` (prisma generate → next build → static-asset sync into .next/standalone) instead of bare `next build` — the standalone bundle that .zscripts/build.sh deploys was missing .next/static (broken CSS/JS in that deployment path).
+   - Killed an orphaned next-server (PID 8385, ~330MB) left by the old script.
+
+VERIFICATION (all green):
+- Unit: 32/32 campaign-query tests + intent tests + 4/4 new dedup-normalization tests PASS; tsc at exactly the 212 baseline (zero new errors); lint at 119 baseline.
+- YAML: all 4 workflows parse with correct triggers; ci.yml step structure verified (no continue-on-error anywhere).
+- Production build: green via fixed spawn-build; standalone static assets now synced.
+- Server: standalone mode, health 200, workforce verified (14 agents), OpsLoop running, real DB (10 campaigns / 94 leads / 14 agents).
+- SSE E2E ("specialty coffee roasters", Melbourne): discoveryQuery = "specialty coffee roasters in Melbourne, Australia" (main keywords, NOT industry "Food & Beverage"); 4 passes → 13 leads, 100% on-topic specialty roasters (Market Lane, Seven Seeds, ONA, Zest, Criteria...); 3 enriched; 0 failed; done event clean.
+- WORKER E2E via the REAL server-spawned path ("craft breweries", Wellington): subject "craft breweries" (head: craft, brewery); 7 channels → 130 raw results → relevance filter kept 123 → honest LLM extraction (15 companies, no fabrication) → on-topic sub-queries (nano breweries, brewpubs, taprooms) → 14 leads, ALL genuine Wellington craft breweries (Garage Project, Parrotdog, Kereru, Behemoth, Boneface, Mean Doses...), stages progressed new→enriched→qualified (3 warm)→contacted (3 outreach drafted); campaign status completed; with-leads API 200. Survived SDK 429 rate-limit storms via retry/backoff. Test campaigns deleted after verification.
+
+KNOWN REMAINING ITEM (user action required):
+- GitHub push pipeline is DOWN: GITHUB_TOKEN was lost in the container rollback (.env restored with all other keys, but no GITHUB_TOKEN; ~/.git-credentials and PlatformToken table empty). 357 local commits are queued; the workforce git_sync job fails every cycle with "could not read Username". Restore by adding GITHUB_TOKEN=<PAT with repo+workflow scopes> to /home/z/my-project/.env — the git_sync job (or scripts/git-push-now.sh) will auto-wire the credential store and push on its next cycle.
+
+Stage Summary:
+- CI now actually gates: build hard-fails, lint/typecheck ratchet against committed baselines (212/119) — debt can only shrink
+- The autoRun pipeline path works end-to-end for the first time (runtime + DB path + keyword policy + relevance filter + dedup), consistent with the SSE stream path
+- Stream failures are honest: infra outage → explicit error + independent fallback chain, never silent zero-results, never fabricated leads
+- OpsLoop false-failure noise eliminated (training skip); mcporter spawn noise eliminated
+- Server lifecycle production-grade: stale-kill, standalone server, full build pipeline with asset sync
+- BLOCKER for GitHub sync: GITHUB_TOKEN must be restored by the user (only missing credential)

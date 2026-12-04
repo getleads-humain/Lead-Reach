@@ -29,7 +29,7 @@ if (fs.existsSync(envPath)) {
     line = line.trim();
     if (!line || line.startsWith('#')) return;
     const idx = line.indexOf('=');
-    if (idx > 0) env[line.slice(0, idx).trim()] = line.slice(idx + 1].trim();
+    if (idx > 0) env[line.slice(0, idx).trim()] = line.slice(idx + 1).trim();
   });
 }
 env.NODE_ENV = 'production';
