@@ -292,6 +292,8 @@ export async function trainAgentOnce(slug: string): Promise<{
   docTitle?: string;
   sources?: string[];
   error?: string;
+  skipped?: boolean;
+  summary?: string;
 }> {
   const agent = await db.workforceAgent.findFirst({ where: { slug } });
   if (!agent) return { ok: false, error: `Agent not found: ${slug}` };
@@ -313,7 +315,17 @@ export async function trainAgentOnce(slug: string): Promise<{
   }
 
   const topic = curriculum.find(t => !learnedIds.has(t.id));
-  if (!topic) return { ok: false, error: `${agent.name} has completed the full curriculum (${curriculum.length}/${curriculum.length})` };
+  if (!topic) {
+    // Full curriculum already learned — this is a SUCCESSFUL no-op, not a
+    // failure. Returning ok:false made the OpsLoop report the training job
+    // as FAILED every cycle for fully-trained agents, polluting the health
+    // metrics with false incidents.
+    return {
+      ok: true,
+      skipped: true,
+      summary: `${agent.name} has completed the full curriculum (${curriculum.length}/${curriculum.length}) — nothing new to learn`,
+    };
+  }
 
   // Create the real task
   const task = await db.workforceTask.create({

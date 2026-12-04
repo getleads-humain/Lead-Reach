@@ -7,6 +7,14 @@
  * NEVER uses hardcoded/fake data — if all search channels fail,
  * the campaign is marked as failed with a helpful error message.
  *
+ * KEYWORD POLICY (shared with the SSE stream route via campaign-query.ts):
+ * the campaign's MAIN keywords (searchKeywords → campaign name → industry
+ * fallback) drive every search channel. The broad industry label and
+ * location are NEVER prepended to the query — the caller already built the
+ * discovery query with buildDiscoveryQuery(). Results and extracted
+ * companies are filtered by the keyword-relevance filter BEFORE being
+ * saved as leads, so off-topic noise never reaches the Leads section.
+ *
  * Usage: bun run src/lib/workers/pipeline-worker.ts <campaignId> <query> [industry] [location]
  */
 
@@ -24,6 +32,12 @@ import {
 } from '../agent-reach-bridge';
 import { callLLMForJSON } from '../agent-executor';
 import { directDuckDuckGoSearch } from '../direct-search';
+import {
+  resolveSearchSubject,
+  buildSubjectProfile,
+  isRelevantSearchResult,
+  type SubjectMatchProfile,
+} from '../campaign-query';
 
 // NOTE: Hardcoded COMPANIES_BY_INDUSTRY fallback removed.
 // If ALL search channels fail, we mark the campaign as failed
@@ -76,7 +90,8 @@ IMPORTANT RULES:
 - Extract as much detail as possible from the snippet
 - If you can't find certain fields, use null
 - Deduplicate companies that appear multiple times
-- Include AT LEAST 5 companies if the search results contain any business-related content`;
+- Extract ONLY companies that are explicitly named in the results with a real website URL
+- NEVER invent, guess, or infer companies to reach a count — if fewer than 5 real companies are present, return fewer`;
 
 /**
  * Run real multi-channel search using agent-reach-bridge tools.
@@ -86,8 +101,13 @@ async function realMultiChannelSearch(
   query: string,
   industry: string,
   location: string,
+  subjectProfile: SubjectMatchProfile,
 ): Promise<{ companies: Array<Record<string, unknown>>; channelsUsed: string[] }> {
-  const searchQuery = [query, industry, location].filter(Boolean).join(' ');
+  // The query arrives ALREADY built by buildDiscoveryQuery() at the caller:
+  // "<main keywords> [location]". Do NOT re-append industry/location — the
+  // broad industry label ("Agriculture", "Technology") dilutes the user's
+  // main keywords and was the root cause of off-topic leads.
+  const searchQuery = query;
   const channelsUsed: string[] = [];
   const rawResults: SearchResult[] = [];
   const seenUrls = new Set<string>();
@@ -96,7 +116,8 @@ async function realMultiChannelSearch(
 
   // ===== Channel 1: discoverBusinesses (exhaustive deep search with pagination) =====
   try {
-    const discoveryResult = await discoverBusinesses(query, location, industry);
+    // Subject-driven query only — no industry/location re-append.
+    const discoveryResult = await discoverBusinesses(searchQuery);
     if (discoveryResult.success && Array.isArray(discoveryResult.data)) {
       for (const r of discoveryResult.data) {
         if (r.url && !seenUrls.has(r.url)) {
@@ -130,7 +151,9 @@ async function realMultiChannelSearch(
 
   // ===== Channel 3: LinkedIn company search =====
   try {
-    const linkedInResult = await linkedInSearchCompanies(`${industry} ${location} company`, 25);
+    // Subject-driven (was: "${industry} ${location} company" — broad industry
+    // labels flooded this channel with off-topic companies).
+    const linkedInResult = await linkedInSearchCompanies(searchQuery, 25);
     if (linkedInResult.success && Array.isArray(linkedInResult.data)) {
       for (const r of linkedInResult.data) {
         if (r.url && !seenUrls.has(r.url)) {
@@ -147,7 +170,8 @@ async function realMultiChannelSearch(
 
   // ===== Channel 4: GitHub repos (find tech companies by their open source) =====
   try {
-    const githubResult = await githubSearchRepos(`${industry || query} tool software`, 25);
+    // Subject-driven (was: "${industry || query} tool software").
+    const githubResult = await githubSearchRepos(searchQuery, 25);
     if (githubResult.success && Array.isArray(githubResult.data)) {
       for (const r of githubResult.data) {
         if (r.url && !seenUrls.has(r.url)) {
@@ -216,14 +240,29 @@ async function realMultiChannelSearch(
 
   console.log(`[PipelineWorker] Total unique raw results: ${rawResults.length} from ${channelsUsed.length} channels: [${channelsUsed.join(', ')}]`);
 
+  // ── KEYWORD-RELEVANCE FILTER (pre-extraction) ──
+  // Off-topic results are dropped BEFORE the LLM extraction pass: cheaper
+  // (fewer tokens), more accurate (the extractor never sees noise), and
+  // consistent with the SSE stream route's filter.
+  let relevantResults = rawResults;
+  if (subjectProfile.headTokens.length > 0 && rawResults.length > 0) {
+    relevantResults = rawResults.filter((r) =>
+      isRelevantSearchResult({ title: r.title, url: r.url, snippet: r.snippet }, subjectProfile),
+    );
+    console.log(
+      `[PipelineWorker] Relevance filter: kept ${relevantResults.length}/${rawResults.length}` +
+        ` (keywords: ${subjectProfile.headTokens.join(', ')})`,
+    );
+  }
+
   // Use LLM to extract company data from search results
   let companies: Array<Record<string, unknown>> = [];
 
-  if (rawResults.length > 0) {
+  if (relevantResults.length > 0) {
     // Process ALL results in batches of 50
     const BATCH_SIZE = 50;
-    for (let batchStart = 0; batchStart < rawResults.length; batchStart += BATCH_SIZE) {
-      const batch = rawResults.slice(batchStart, batchStart + BATCH_SIZE);
+    for (let batchStart = 0; batchStart < relevantResults.length; batchStart += BATCH_SIZE) {
+      const batch = relevantResults.slice(batchStart, batchStart + BATCH_SIZE);
       try {
         const batchCompanies = await callLLMForJSON<Array<Record<string, unknown>>>(
           EXTRACTION_PROMPT,
@@ -243,16 +282,14 @@ async function realMultiChannelSearch(
         const subQueryPrompt = `You are a B2B lead generation expert. Given the following search query and extracted companies, identify 3-5 specific sub-categories, niches, or market segments that could yield ADDITIONAL companies not yet found.
 
 Search query: "${searchQuery}"
-Industry: "${industry}"
-Location: "${location}"
 
 Companies already found (${companies.length}):
 ${companies.slice(0, 15).map(c => `- ${(c.companyName as string) || 'Unknown'}`).join('\n')}
 
-Return a JSON array of sub-query strings for targeted searches:
-["sub-category 1 companies location", "niche 2 firms location", ...]
+Return a JSON array of sub-query strings for targeted searches. Each sub-query MUST stay on-topic for the search query above (same main keywords, different niche/angle):
+["niche 1 companies", "niche 2 suppliers", ...]
 
-IMPORTANT: Each sub-query should target a DIFFERENT segment than what's already found.`;
+IMPORTANT: Each sub-query should target a DIFFERENT segment than what's already found, but NEVER drift off the main topic.`;
 
         const subQueries = await callLLMForJSON<string[]>(subQueryPrompt, `Generate sub-queries for: ${searchQuery}`, []);
 
@@ -263,7 +300,7 @@ IMPORTANT: Each sub-query should target a DIFFERENT segment than what's already 
 
           for (const subQ of subQueries.slice(0, 5)) {
             try {
-              const subDiscovery = await discoverBusinesses(subQ, location, industry);
+              const subDiscovery = await discoverBusinesses(subQ);
               if (subDiscovery.success && Array.isArray(subDiscovery.data)) {
                 subQueryResults.push(...subDiscovery.data);
               }
@@ -314,6 +351,18 @@ async function main() {
   console.log(`[PipelineWorker] Starting deep search pipeline for campaign ${campaignId}`);
   console.log(`[PipelineWorker] Query: "${query}", Industry: "${industry}", Location: "${location}"`);
 
+  // ── Resolve the campaign's MAIN keywords for the relevance filter ──
+  // Same priority chain as the SSE stream route: searchKeywords →
+  // campaign name (when specific) → targetIndustry. The query argv is
+  // already built from these; the profile powers the relevance filter.
+  const campaign = await db.campaign.findUnique({
+    where: { id: campaignId },
+    select: { id: true, name: true, searchKeywords: true, targetIndustry: true, targetLocation: true },
+  });
+  const subject = campaign ? resolveSearchSubject(campaign) : query;
+  const subjectProfile = buildSubjectProfile(subject, campaign?.targetLocation || location || '');
+  console.log(`[PipelineWorker] Keyword filter subject: "${subject}" (head: [${subjectProfile.headTokens.join(', ')}])`);
+
   try {
     // Stage 1: Prospect Discovery (real multi-channel search, NOT hardcoded)
     console.log('[PipelineWorker] Stage 1: Discovery (real multi-channel search)...');
@@ -335,7 +384,7 @@ async function main() {
     let channelsUsed: string[] = [];
 
     try {
-      const searchResult = await realMultiChannelSearch(query, industry || '', location || '');
+      const searchResult = await realMultiChannelSearch(query, industry || '', location || '', subjectProfile);
       companies = searchResult.companies;
       channelsUsed = searchResult.channelsUsed;
       console.log(`[PipelineWorker] Real search found ${companies.length} companies from ${channelsUsed.length} channels`);
@@ -347,10 +396,17 @@ async function main() {
     if (companies.length === 0) {
       console.warn('[PipelineWorker] Multi-channel search returned 0 companies, trying DuckDuckGo fallback');
       try {
-        const ddgResult = await directDuckDuckGoSearch([query, industry, location].filter(Boolean).join(' '), 20);
+        // Subject-driven query only — industry/location are already baked
+        // into the caller-built query; re-appending dilutes the keywords.
+        const ddgResult = await directDuckDuckGoSearch(query, 20);
         if (ddgResult.success && ddgResult.data.length > 0) {
+          // Keyword-relevance filter on the fallback results too
+          const ddgRelevant = subjectProfile.headTokens.length > 0
+            ? ddgResult.data.filter((r) => isRelevantSearchResult(r, subjectProfile))
+            : ddgResult.data;
+          console.log(`[PipelineWorker] DuckDuckGo fallback relevance filter: kept ${ddgRelevant.length}/${ddgResult.data.length}`);
           // Convert DDG results to company-like objects
-          companies = ddgResult.data.map(r => {
+          companies = ddgRelevant.map(r => {
             let companyName = r.title
               .replace(/\s*[\|\-–—]\s*(Homepage|Official Site|Home|LinkedIn|Facebook|Twitter|Crunchbase).*$/i, '')
               .trim();
@@ -367,11 +423,30 @@ async function main() {
             };
           });
           channelsUsed = ['duckduckgo_fallback'];
-          console.log(`[PipelineWorker] DuckDuckGo fallback found ${companies.length} results`);
+          console.log(`[PipelineWorker] DuckDuckGo fallback found ${companies.length} relevant results`);
         }
       } catch (ddgErr) {
         console.warn(`[PipelineWorker] DuckDuckGo fallback failed: ${ddgErr instanceof Error ? ddgErr.message.slice(0, 100) : 'Unknown'}`);
       }
+    }
+
+    // ── POST-EXTRACTION RELEVANCE FILTER ──
+    // Belt-and-suspenders: even after the pre-extraction filter, the LLM
+    // extraction can emit companies that don't match the main keywords
+    // (e.g. a news site named in a snippet). Drop them before saving.
+    if (subjectProfile.headTokens.length > 0 && companies.length > 0) {
+      const before = companies.length;
+      companies = companies.filter((c) =>
+        isRelevantSearchResult(
+          {
+            title: (c.companyName as string) || '',
+            url: (c.website as string) || '',
+            snippet: (c.description as string) || '',
+          },
+          subjectProfile,
+        ),
+      );
+      console.log(`[PipelineWorker] Post-extraction relevance filter: kept ${companies.length}/${before}`);
     }
 
     // If ALL search channels failed, mark campaign as failed with useful message

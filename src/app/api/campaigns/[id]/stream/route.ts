@@ -32,7 +32,7 @@ import {
   onLeadScored,
   onPipelineComplete,
 } from '@/lib/workforce/bridge';
-import { webRead } from '@/lib/agent-reach-bridge';
+import { webRead, exaSearch as bridgeExaSearch } from '@/lib/agent-reach-bridge';
 import { callLLMForJSON } from '@/lib/llm';
 import {
   buildDiscoveryQuery,
@@ -540,16 +540,52 @@ export async function POST(
       // Primary: multi-engine web search (z-ai SDK gateway → DuckDuckGo).
       // searchWeb caches engines that hard-fail (e.g. DDG is network-blocked
       // in the sandbox), so the pipeline never burns minutes on timeouts.
+      //
+      // VITALITY: if searchWeb fails at the INFRASTRUCTURE level (all engines
+      // down/cooldown), we do NOT silently proceed with zero results — that
+      // would tell the user "no leads exist for your keywords" when the truth
+      // is "search was unavailable". Instead: fall back to the independent
+      // exaSearch chain (separate engines, no shared cooldown state), and if
+      // that also fails, end the stream with an explicit infrastructure
+      // error so the user knows to retry — no fabricated leads, ever.
+      let searchInfraFailed = false;
       searchWeb(discoveryQuery, 10)
         .then(async (searchResponse) => {
           if (aborted) return;
-          const results: SearchResult[] = searchResponse.success ? searchResponse.data : [];
+          let results: SearchResult[] = searchResponse.success ? searchResponse.data : [];
           if (!searchResponse.success) {
             console.warn('[CampaignStream] Primary web search failed:', searchResponse.error);
+            // Independent fallback chain (DDG-direct → Jina-DDG → SDK → …).
+            // Does not share searchWeb's engine-cooldown state, so it can
+            // still succeed while searchWeb's engines are in cooldown.
+            try {
+              send('step_progress', {
+                stepIndex: 0,
+                message: 'Primary search unavailable — retrying via the fallback search chain…',
+                partialData: { candidateCount: 0 },
+              });
+              const alt = await bridgeExaSearch(discoveryQuery, 15);
+              if (alt.success && Array.isArray(alt.data) && alt.data.length > 0) {
+                results = alt.data
+                  .filter((r) => r.url && (r.title || r.url))
+                  .map((r) => ({
+                    title: r.title || r.url,
+                    url: r.url,
+                    snippet: r.snippet || '',
+                    publishedDate: r.publishedDate,
+                  }));
+                console.log(`[CampaignStream] Fallback search chain recovered ${results.length} results`);
+              }
+            } catch (altErr) {
+              console.warn('[CampaignStream] Fallback search chain failed:', altErr instanceof Error ? altErr.message.slice(0, 120) : altErr);
+            }
+            if (results.length === 0) {
+              searchInfraFailed = true;
+            }
           }
           send('step_progress', {
             stepIndex: 0,
-            message: `Found ${results.length} candidates from ${searchResponse.engine === 'none' ? 'web search' : searchResponse.engine}`,
+            message: `Found ${results.length} candidates from ${searchResponse.success ? (searchResponse.engine === 'none' ? 'web search' : searchResponse.engine) : 'fallback search chain'}`,
             partialData: { candidateCount: results.length },
           });
 
@@ -736,6 +772,39 @@ export async function POST(
           }
 
           if (savedLeads.length === 0) {
+            if (searchInfraFailed) {
+              // HONEST infrastructure failure — the user must know search was
+              // unavailable, NOT that their keywords have no leads. Never
+              // fabricate leads to mask an outage.
+              const failMsg =
+                'Web search is temporarily unavailable (all search engines failed or are cooling down after errors). ' +
+                'No leads were invented to fill the gap — please run the pipeline again in a few minutes.';
+              console.error('[CampaignStream] Search infrastructure failure — ending stream honestly:', failMsg);
+              completeStageTask(campaignId, 'prospect-discovery', {
+                query: discoveryQuery,
+                candidatesFound: 0,
+                candidatesRelevant: 0,
+                filteredIrrelevant: 0,
+                leadsSaved: 0,
+                newLeads: 0,
+                error: failMsg,
+              }, true).catch(() => {});
+              send('pipeline_progress', {
+                phase: 'error',
+                overallProgress: 100,
+                message: failMsg,
+              });
+              send('error', {
+                message: failMsg,
+                recoverable: true,
+              });
+              send('done', {
+                campaignId,
+                summary: { discovered: 0, enriched: 0, failed: 0, skipped: 0 },
+                leads: [],
+              });
+              return;
+            }
             // No candidates found — end gracefully
             send('pipeline_progress', {
               phase: 'complete',

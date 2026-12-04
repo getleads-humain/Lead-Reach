@@ -1,8 +1,15 @@
 # LeadReach — Main CI Workflow
 # =============================
 # Runs on every push to main/develop and every PR.
-# Gates merges on: lint, typecheck, build.
-# (Tests are run in agentic-evals.yml — this workflow is for code health.)
+#
+# Gating policy (industry-standard ratchet for legacy debt):
+#   - Build    : HARD GATE — a broken build can never merge.
+#   - Typecheck: RATCHET   — may report at most .github/baselines.json
+#                            "tsc" pre-existing errors; any NEW error fails.
+#   - Lint     : RATCHET   — same, keyed on "lint".
+# The ratchet means the legacy error count can only go DOWN: fix errors,
+# then lower the baseline to lock in the gain.
+# (Functional/agentic tests are run in agentic-evals.yml + agentic-safety.yml.)
 
 name: CI
 
@@ -39,22 +46,21 @@ jobs:
         env:
           DATABASE_URL: file:./db/ci.db
 
-      - name: Lint
-        run: npm run lint
-        continue-on-error: true # lint errors should not block CI for now
+      - name: Lint (ratchet — no new errors beyond baseline)
+        run: node scripts/ci-ratchet.mjs lint
+        env:
+          DATABASE_URL: file:./db/ci.db
 
-      - name: Typecheck
-        run: npx tsc --noEmit
+      - name: Typecheck (ratchet — no new errors beyond baseline)
+        run: node scripts/ci-ratchet.mjs tsc
         env:
           DATABASE_URL: file:./db/ci.db
           ZHIPU_API_KEY: ci-placeholder-key
-        continue-on-error: true # typecheck errors should not block CI for now
 
-      - name: Build
+      - name: Build (hard gate)
         run: npm run build
         env:
           DATABASE_URL: file:./db/ci.db
           ZHIPU_API_KEY: ci-placeholder-key
           NEXT_PUBLIC_SUPABASE_URL: https://ci-placeholder.supabase.co
           NEXT_PUBLIC_SUPABASE_ANON_KEY: ci-placeholder-anon-key
-        continue-on-error: true # build errors should not block CI for now

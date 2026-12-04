@@ -1,6 +1,12 @@
 /**
  * Detached build launcher — mirrors .zscripts/dev.sh's spawn pattern
  * that survives the sandbox's tini process reaper.
+ *
+ * Runs `npm run build` (NOT bare `next build`) so the FULL canonical
+ * pipeline executes: prisma generate → next build → static-asset sync
+ * into .next/standalone. Bare `next build` skipped the asset sync, so
+ * the standalone bundle that .zscripts/build.sh deploys was missing
+ * .next/static — broken CSS/JS in that deployment path.
  */
 const { spawn } = require('child_process');
 const fs = require('fs');
@@ -21,8 +27,8 @@ env.NODE_OPTIONS = '--max-old-space-size=1024';
 env.DATABASE_URL = 'file:/home/z/my-project/db/custom.db';
 
 const child = spawn(
-  '/home/z/my-project/node_modules/.bin/next',
-  ['build'],
+  'npm',
+  ['run', 'build'],
   {
     cwd: '/home/z/my-project',
     env,

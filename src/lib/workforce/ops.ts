@@ -772,9 +772,11 @@ async function jobTrainingSession(ctx: JobContext): Promise<JobResult> {
   }
 
   const result = await trainAgentOnce(bestSlug);
-  const summary = result.ok
-    ? `Training session: trained ${bestSlug} on "${result.topic}" from live web sources (${result.sources?.length ?? 0} cited).`
-    : `Training session: ${bestSlug} — ${result.error?.slice(0, 140)}`;
+  const summary = !result.ok
+    ? `Training session: ${bestSlug} — ${result.error?.slice(0, 140)}`
+    : result.skipped
+      ? `Training session: ${bestSlug} — ${result.summary?.slice(0, 140) ?? 'curriculum complete, skipped'}`
+      : `Training session: trained ${bestSlug} on "${result.topic}" from live web sources (${result.sources?.length ?? 0} cited).`;
 
   await logAgentActivity(ctx.agent.id, {
     category: 'task',

@@ -534,6 +534,11 @@ export async function webReadMultiple(urls: string[]): Promise<ToolResult<WebRea
 // Channel 2: Web Search (z-ai-web-dev-sdk → Exa/mcporter → Jina)
 // ============================================================
 
+// mcporter binary availability (cached): true once a spawn fails with
+// ENOENT — the binary is not installed on this host, so skip it forever
+// instead of re-spawning (and failing) on every search.
+let mcporterUnavailable = false;
+
 /**
  * AI-powered web search using multiple sources with smart fallback.
  *
@@ -753,25 +758,35 @@ export async function exaSearch(query: string, numResults = 25): Promise<ToolRes
   }
 
   // ===== METHOD 3: mcporter Exa (if available) =====
-  try {
-    const { stdout } = await runCommand(
-      'mcporter', ['call', `exa.web_search_exa(query: "${sanitizeCommandArg(query)}", numResults: ${numResults})`],
-      25000,
-    );
-    
-    const parsed = safeJsonParse<Record<string, unknown>[]>(stdout);
-    if (parsed && Array.isArray(parsed) && parsed.length > 0) {
-      const results: SearchResult[] = parsed.map((item: Record<string, unknown>) => ({
-        title: (item.title as string) || '',
-        url: (item.url as string) || '',
-        snippet: (item.text as string)?.slice(0, 300) || (item.snippet as string) || '',
-        score: (item.score as number) || undefined,
-        publishedDate: (item.publishedDate as string) || undefined,
-      }));
-      return makeResult(results, channel, 'Exa via mcporter', stdout.slice(0, 2000));
+  // Cached availability: after the first ENOENT (binary not installed on
+  // this host) we never spawn it again — previously every exaSearch call
+  // retried the spawn and logged a noisy failure.
+  if (!mcporterUnavailable) {
+    try {
+      const { stdout } = await runCommand(
+        'mcporter', ['call', `exa.web_search_exa(query: "${sanitizeCommandArg(query)}", numResults: ${numResults})`],
+        25000,
+      );
+
+      const parsed = safeJsonParse<Record<string, unknown>[]>(stdout);
+      if (parsed && Array.isArray(parsed) && parsed.length > 0) {
+        const results: SearchResult[] = parsed.map((item: Record<string, unknown>) => ({
+          title: (item.title as string) || '',
+          url: (item.url as string) || '',
+          snippet: (item.text as string)?.slice(0, 300) || (item.snippet as string) || '',
+          score: (item.score as number) || undefined,
+          publishedDate: (item.publishedDate as string) || undefined,
+        }));
+        return makeResult(results, channel, 'Exa via mcporter', stdout.slice(0, 2000));
+      }
+    } catch (err) {
+      // mcporter not available, try fallback
+      const msg = err instanceof Error ? err.message : String(err);
+      if (/ENOENT|spawn\s+mcporter/i.test(msg)) {
+        mcporterUnavailable = true;
+        console.log('[exaSearch] mcporter binary not available on this host — skipping it on future searches');
+      }
     }
-  } catch {
-    // mcporter not available, try fallback
   }
 
   // ===== METHOD 4: Jina Search API (requires API key) =====
