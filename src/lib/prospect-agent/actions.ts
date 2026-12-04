@@ -312,10 +312,18 @@ export async function executeCompanyResearch(
   // The intent classifier sometimes passes the entire user message instead of
   // just the company name. Extract the actual company name from messy input.
   let cleanName = companyName.trim();
-  
+
+  // PRIORITY 1: an explicit 'The company name is "X"' clause — the campaign
+  // stream builds exactly this enrichment message format, and it is the most
+  // reliable name signal available.
+  const explicitNameMatch = cleanName.match(/company name is\s+["“']?([^"”'.]{2,120})["”']?/i);
+  const explicitName = explicitNameMatch?.[1]?.trim();
+
   // If the input contains a URL, extract the company name from it or from text before the URL
   const urlMatch = cleanName.match(/https?:\/\/(?:www\.)?([a-zA-Z0-9-]+)\.[a-z]{2,}/);
-  if (urlMatch) {
+  if (explicitName && explicitName.length > 1) {
+    cleanName = explicitName;
+  } else if (urlMatch) {
     // We have a URL — extract domain name as fallback
     const domainName = urlMatch[1].replace(/-/g, ' ').replace(/\b\w/g, l => l.toUpperCase());
     // Check if there's a company name before the URL
@@ -328,7 +336,10 @@ export async function executeCompanyResearch(
       .replace(/^(?:research|tell me about|look up|find info on|analyze|please research|company:)\s+/i, '')
       .replace(/\s+(?:from|on|at)\s+(?:their\s+)?(?:website|site|url|page)$/i, '')
       .trim();
-    cleanName = cleanBefore.length > 2 ? cleanBefore : domainName;
+    // Filler guard: phrases like "the company at" / "research" are sentence
+    // scaffolding, NOT a company name — prefer the domain in that case.
+    const isFiller = /^(?:the\s+)?(?:company|business|website|site|organization|org|brand|firm)\b/i.test(cleanBefore);
+    cleanName = !isFiller && cleanBefore.length > 2 ? cleanBefore : domainName;
   }
 
   // Strip common prefixes — bounded input + non-capturing groups

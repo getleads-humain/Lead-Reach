@@ -208,6 +208,41 @@ function recordSuccess(model: string): void {
 // Direct HTTP LLM Call
 // ============================================================
 
+/**
+ * SDK-gateway chat completion (platform mode).
+ *
+ * Inside the sandbox the platform gateway (internal-api.z.ai) serves chat
+ * completions with glm-4-plus class models at ~400ms latency and WITHOUT the
+ * per-key concurrency=1 rate limit that plagues the public api.z.ai endpoint
+ * (429 "1305 service overloaded" loops). Try it first; the JWT-authenticated
+ * direct fetch below remains as the fallback for deployments that have no
+ * .z-ai-config gateway.
+ */
+async function sdkChatCompletion(params: {
+  model: string;
+  messages: Array<{ role: string; content: string }>;
+  temperature?: number;
+  max_tokens?: number;
+}): Promise<{
+  choices?: Array<{
+    finish_reason?: string;
+    index?: number;
+    message?: { content?: string; role?: string; reasoning_content?: string };
+  }>;
+} | null> {
+  const zai = await getSDK();
+  const body: Record<string, unknown> = {
+    model: params.model,
+    messages: params.messages,
+    temperature: params.temperature,
+    max_tokens: params.max_tokens,
+    thinking: { type: 'disabled' },
+  };
+  const completion = await zai.chat.completions.create(body);
+  if (!completion || !Array.isArray(completion.choices)) return null;
+  return completion;
+}
+
 async function directChatCompletion(params: {
   model: string;
   messages: Array<{ role: string; content: string }>;
@@ -294,31 +329,98 @@ async function directChatCompletion(params: {
 
 let zaiInstance: any = null;
 let zaiTokenUsed = '';
+let zaiMode: 'platform' | 'jwt' | null = null;
 
+/**
+ * Get a z-ai-web-dev-sdk instance.
+ *
+ * Priority order:
+ *   1. PLATFORM MODE — `ZAI.create()` reads the gateway config file
+ *      (`.z-ai-config` in cwd, home, or /etc). Inside the Z.ai sandbox this
+ *      points at the internal gateway (`internal-api.z.ai/v1`) which serves
+ *      BOTH `functions.invoke('web_search', …)` and `chat.completions` with
+ *      no API-key rate limits. The public `api.z.ai/api/paas/v4` endpoint
+ *      404s on `/functions/invoke` — that is why SDK web search silently
+ *      returned nothing for months.
+ *   2. JWT MODE — build a config from the Zhipu API key (ZHIPU_API_KEY /
+ *      ZHIPU_AI_API_KEY / ZAI_API_KEY). This is the path for deployments
+ *      outside the sandbox where no .z-ai-config exists.
+ */
 async function getSDK(): Promise<any> {
+  // Cached platform instance — reuse for the process lifetime
+  if (zaiInstance && zaiMode === 'platform') {
+    return zaiInstance;
+  }
+
+  // Cached JWT instance — reuse only while the token is unchanged
   const token = getZhipuToken();
+  if (zaiInstance && zaiMode === 'jwt' && zaiTokenUsed === token) {
+    return zaiInstance;
+  }
+
+  const ZAI = (await import('z-ai-web-dev-sdk')).default;
+
+  // ── 1. Platform gateway (sandbox) ──
+  try {
+    zaiInstance = await ZAI.create();
+    zaiMode = 'platform';
+    zaiTokenUsed = '';
+    console.log('[getSDK] Created ZAI instance from platform .z-ai-config gateway');
+    return zaiInstance;
+  } catch (platformErr) {
+    const pmsg = platformErr instanceof Error ? platformErr.message : String(platformErr);
+    console.log(`[getSDK] Platform .z-ai-config unavailable (${pmsg.slice(0, 80)}) — falling back to JWT config`);
+  }
+
+  // ── 2. JWT config (production) ──
   if (!token) {
     throw new Error('Zhipu AI API key not configured — cannot generate JWT token');
   }
+  try {
+    // The SDK's declared constructor is private (it wants ZAI.create() from a
+    // config file), but a custom config is valid for JWT-authenticated
+    // deployments — cast around the private-constructor type declaration.
+    const ZAICtor = ZAI as unknown as new (config: Record<string, unknown>) => any;
+    const config = {
+      baseUrl: getZhipuApiBase(),
+      apiKey: token,
+    };
+    zaiInstance = new ZAICtor(config);
+    zaiMode = 'jwt';
+    zaiTokenUsed = token;
+    console.log('[getSDK] Created ZAI instance with fresh JWT token');
+    return zaiInstance;
+  } catch (initError) {
+    const msg = initError instanceof Error ? initError.message : 'Unknown error';
+    console.error(`[getSDK] Failed to create ZAI instance: ${msg}`);
+    throw initError;
+  }
+}
 
-  if (!zaiInstance || zaiTokenUsed !== token) {
+/**
+ * Invoke a z-ai-web-dev-sdk remote function (e.g. 'web_search') with a single
+ * retry that rebuilds the SDK instance (handles stale platform tokens).
+ */
+export async function invokeSDKFunction(
+  functionName: string,
+  args: Record<string, unknown>,
+): Promise<unknown> {
+  let lastError: unknown = null;
+  for (let attempt = 0; attempt < 2; attempt++) {
     try {
-      const ZAI = (await import('z-ai-web-dev-sdk')).default;
-      const config = {
-        baseUrl: getZhipuApiBase(),
-        apiKey: token,
-      };
-      zaiInstance = new ZAI(config);
-      zaiTokenUsed = token;
-      console.log('[getSDK] Created ZAI instance with fresh JWT token');
-    } catch (initError) {
-      const msg = initError instanceof Error ? initError.message : 'Unknown error';
-      console.error(`[getSDK] Failed to create ZAI instance: ${msg}`);
-      throw initError;
+      const zai = await getSDK();
+      return await zai.functions.invoke(functionName, args);
+    } catch (err) {
+      lastError = err;
+      const msg = err instanceof Error ? err.message : String(err);
+      console.warn(`[invokeSDKFunction] ${functionName} attempt ${attempt + 1} failed: ${msg.slice(0, 120)}`);
+      // Reset so the next attempt rebuilds from scratch (fresh token/config)
+      zaiInstance = null;
+      zaiTokenUsed = '';
+      zaiMode = null;
     }
   }
-
-  return zaiInstance;
+  throw lastError instanceof Error ? lastError : new Error(String(lastError));
 }
 
 export function resetSDK(): void {
@@ -516,7 +618,38 @@ export async function callLLM(options: LLMCallOptions): Promise<string | null> {
     thinkingBudget = 'standard',
   } = options;
 
+  // ─── SDK PLATFORM GATEWAY HELPER ─────────────────────────────
+  // The platform gateway (.z-ai-config → internal-api.z.ai) works even
+  // WITHOUT a Zhipu API key and is immune to the public host's rate-limit
+  // cooldowns. Try it before every early-return path below.
+  const attemptSdkGateway = async (sdkModel: string): Promise<string | null> => {
+    try {
+      const sdkCompletion = await sdkChatCompletion({
+        model: sdkModel,
+        messages: [
+          { role: 'system', content: systemPrompt },
+          { role: 'user', content: userMessage },
+        ],
+        temperature,
+        max_tokens: maxTokens,
+      });
+      const sdkContent = sdkCompletion ? extractContent(sdkCompletion) : '';
+      if (sdkContent.trim() && !isHtmlContent(sdkContent)) {
+        recordSuccess(sdkModel);
+        console.log(`[callLLM] Success via platform SDK gateway with ${sdkModel}`);
+        return sdkContent;
+      }
+    } catch (sdkErr) {
+      const smsg = sdkErr instanceof Error ? sdkErr.message : String(sdkErr);
+      console.log(`[callLLM] SDK gateway path unavailable (${smsg.slice(0, 80)}) — using direct JWT path`);
+    }
+    return null;
+  };
+
   if (!isZhipuConfigured()) {
+    // No Zhipu key in env — but the platform gateway may still serve us
+    const viaSdk = await attemptSdkGateway(model);
+    if (viaSdk) return viaSdk;
     console.error('[callLLM] Zhipu AI API key not configured — check ZHIPU_AI_API_KEY env var');
     return null;
   }
@@ -531,10 +664,14 @@ export async function callLLM(options: LLMCallOptions): Promise<string | null> {
   // structured fallbacks that produce useful responses without an LLM,
   // so a null return here is graceful degradation, NOT a failure.
   //
-  // EXCEPTION: If `forceCallDespiteCooldown` is set, we still attempt
+  // EXCEPTION 1: If `forceCallDespiteCooldown` is set, we still attempt
   // the call. Use this for health probes and other critical paths
   // where waiting is preferable to skipping.
+  // EXCEPTION 2: The platform SDK gateway is NOT subject to api.z.ai
+  // cooldowns — try it before giving up.
   if (isInRateLimitCooldown('api.z.ai') && !options.forceCallDespiteCooldown) {
+    const viaSdk = await attemptSdkGateway(model);
+    if (viaSdk) return viaSdk;
     const remainingMs = getRateLimitCooldownRemaining('api.z.ai');
     console.warn(`[callLLM] Z.AI host in cooldown (${Math.round(remainingMs / 1000)}s remaining) — returning null for graceful degradation`);
     return null;
@@ -565,6 +702,16 @@ export async function callLLM(options: LLMCallOptions): Promise<string | null> {
 
   for (const currentModel of modelsToTry) {
     for (let attempt = 0; attempt <= retriesPerModel; attempt++) {
+      // ─── SDK GATEWAY FIRST (platform mode) ─────────────────────
+      // The platform gateway (internal-api.z.ai, loaded from .z-ai-config)
+      // serves chat completions without the public endpoint's per-key
+      // rate limits. When available it is both faster and more reliable,
+      // so try it before touching the rate-limited public path.
+      if (attempt === 0) {
+        const viaSdk = await attemptSdkGateway(currentModel);
+        if (viaSdk) return viaSdk;
+      }
+
       try {
         await waitForRateLimit();
 

@@ -28,9 +28,12 @@
  *   directDuckDuckGoSearch(query, numResults?) — DDG HTML search
  *   directWebRead(url)                         — fetch + extract text
  *   directDuckDuckGoSiteSearch(site, query)    — site:operator search
+ *   searchWeb(query, numResults?)              — multi-engine search
+ *                                                 (z-ai SDK gateway → DDG)
  */
 
 import { fetchIPv4 } from './network-helpers';
+import { invokeSDKFunction } from './llm';
 
 // ─── Types ───────────────────────────────────────────────────────
 
@@ -120,6 +123,131 @@ export async function directDuckDuckGoSiteSearch(
   numResults = 10,
 ): Promise<{ success: boolean; data: SearchResult[]; error?: string }> {
   return directDuckDuckGoSearch(`site:${site} ${query}`, numResults);
+}
+
+// ─── Multi-Engine Web Search (searchWeb) ─────────────────────────
+//
+// Every lead-discovery pipeline in the app used to call
+// directDuckDuckGoSearch directly. In the sandbox DDG is network-blocked
+// (TCP connect hangs → 15s timeout per attempt) and the z-ai SDK's
+// web_search function was silently 404ing because getSDK() pointed at the
+// public api.z.ai endpoint instead of the platform gateway. searchWeb()
+// fixes both problems with an engine chain + failure caching:
+//
+//   1. Z.AI SDK gateway  — highest relevance, ~1.5s, platform-authenticated
+//   2. DuckDuckGo HTML   — fallback for environments where DDG is reachable
+//
+// Engines that hard-fail (network unreachable) are marked unhealthy for
+// ENGINE_COOLDOWN_MS so subsequent searches skip them instantly instead of
+// burning a timeout every call.
+
+const ENGINE_COOLDOWN_MS = 10 * 60 * 1000; // 10 minutes
+const engineFailures = new Map<string, { at: number; reason: string }>();
+
+function isEngineUnhealthy(engine: string): boolean {
+  const f = engineFailures.get(engine);
+  if (!f) return false;
+  if (Date.now() - f.at > ENGINE_COOLDOWN_MS) {
+    engineFailures.delete(engine);
+    return false;
+  }
+  return true;
+}
+
+function markEngineFailed(engine: string, reason: string): void {
+  engineFailures.set(engine, { at: Date.now(), reason: reason.slice(0, 200) });
+  console.warn(`[searchWeb] Engine "${engine}" marked unhealthy for 10min: ${reason.slice(0, 120)}`);
+}
+
+export interface WebSearchResponse {
+  success: boolean;
+  data: SearchResult[];
+  engine: 'zai-sdk' | 'duckduckgo' | 'none';
+  error?: string;
+}
+
+/** Search via the z-ai-web-dev-sdk platform gateway (web_search function). */
+async function zaiSdkSearch(
+  query: string,
+  numResults: number,
+): Promise<WebSearchResponse> {
+  const raw = await invokeSDKFunction('web_search', { query, num: numResults });
+  if (!Array.isArray(raw)) {
+    return { success: false, data: [], engine: 'zai-sdk', error: 'SDK returned non-array result' };
+  }
+  const results: SearchResult[] = [];
+  const seen = new Set<string>();
+  for (const item of raw as Array<{ url?: string; name?: string; title?: string; snippet?: string }>) {
+    const url = item.url || '';
+    const title = item.name || item.title || '';
+    if (!url || !title || seen.has(url)) continue;
+    seen.add(url);
+    results.push({ title, url, snippet: item.snippet || '' });
+    if (results.length >= numResults) break;
+  }
+  return { success: results.length > 0, data: results, engine: 'zai-sdk' };
+}
+
+/**
+ * Multi-engine web search with automatic fallback and failure caching.
+ *
+ * Order: z-ai SDK gateway (platform-authenticated, high relevance) →
+ * DuckDuckGo HTML (works outside the sandbox). The first engine that
+ * returns at least one result wins; engines that hard-fail are skipped
+ * for 10 minutes on subsequent calls.
+ */
+export async function searchWeb(
+  query: string,
+  numResults = 10,
+): Promise<WebSearchResponse> {
+  const errors: string[] = [];
+
+  // ── Engine 1: z-ai SDK gateway ──
+  if (!isEngineUnhealthy('zai-sdk')) {
+    try {
+      const sdk = await zaiSdkSearch(query, numResults);
+      if (sdk.success && sdk.data.length > 0) {
+        return sdk;
+      }
+      if (sdk.error) errors.push(`zai-sdk: ${sdk.error}`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      errors.push(`zai-sdk: ${msg}`);
+      // Only cooldown on INFRASTRUCTURE failures (404 endpoint gone, 401/403
+      // auth, network/timeout). A 422 "No search results available" means the
+      // QUERY yielded nothing (e.g. a malformed over-long query) — the engine
+      // is still healthy and must stay available for the next query.
+      const isQueryLevelError = /422|No search results available/i.test(msg);
+      if (!isQueryLevelError) {
+        markEngineFailed('zai-sdk', msg);
+      }
+    }
+  } else {
+    errors.push('zai-sdk: skipped (recently failed)');
+  }
+
+  // ── Engine 2: DuckDuckGo HTML ──
+  if (!isEngineUnhealthy('duckduckgo')) {
+    const ddg = await directDuckDuckGoSearch(query, numResults);
+    if (ddg.success && ddg.data.length > 0) {
+      return { success: true, data: ddg.data, engine: 'duckduckgo' };
+    }
+    if (ddg.error) {
+      errors.push(`duckduckgo: ${ddg.error}`);
+      // Network-level failures (timeouts, DNS, TLS) → cooldown. HTTP-level
+      // errors (e.g. 403 rate limit) are transient → still cooldown, shorter.
+      markEngineFailed('duckduckgo', ddg.error);
+    }
+  } else {
+    errors.push('duckduckgo: skipped (recently failed)');
+  }
+
+  return {
+    success: false,
+    data: [],
+    engine: 'none',
+    error: errors.join(' | ') || 'All search engines exhausted',
+  };
 }
 
 /**

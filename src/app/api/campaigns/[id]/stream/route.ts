@@ -6,8 +6,9 @@
 //
 //   1. Builds a discovery query from the campaign's fields
 //      (name + description + targetIndustry + targetLocation + targetCompanySize)
-//   2. Phase 1 - DISCOVERY: Calls directDuckDuckGoSearch to find ~10 candidates
-//      and saves each as a basic Lead (stage='new', leadScore=0)
+//   2. Phase 1 - DISCOVERY: Calls searchWeb (z-ai SDK gateway → DuckDuckGo)
+//      to find ~10+ candidates and saves each as a basic Lead
+//      (stage='new', leadScore=0)
 //   3. Phase 2 - ENRICHMENT: For the top 3 candidates, calls
 //      processWithOrchestrator with the candidate URL to fully enrich
 //      (industry, employees, contact info, etc.) and updates the Lead row
@@ -24,14 +25,14 @@ import { NextRequest } from 'next/server';
 import { db } from '@/lib/db';
 import { processWithOrchestrator } from '@/lib/prospect-agent/orchestrator';
 import type { OrchestratorEvent } from '@/lib/prospect-agent/orchestrator-types';
-import { directDuckDuckGoSearch, type SearchResult } from '@/lib/direct-search';
+import { searchWeb, type SearchResult } from '@/lib/direct-search';
 import {
   onLeadsDiscovered,
   onLeadEnriched,
   onLeadScored,
   onPipelineComplete,
 } from '@/lib/workforce/bridge';
-import { discoverBusinesses, webRead } from '@/lib/agent-reach-bridge';
+import { webRead } from '@/lib/agent-reach-bridge';
 import { callLLMForJSON } from '@/lib/llm';
 
 export const maxDuration = 300;
@@ -58,35 +59,31 @@ interface LeadRow {
 
 /**
  * Build a natural-language discovery query from campaign fields.
+ *
+ * Query quality directly determines lead quality, so keep it CLEAN:
+ *   - Subject = targetIndustry when set (e.g. "Cafes"), otherwise the
+ *     campaign name (users often type the intent into the name, e.g.
+ *     "Saffron Bulb Suppliers").
+ *   - Append the location when provided and not already part of the subject.
+ *   - NEVER include the company size ("1-10" is a filter, not a search term)
+ *     or the free-text description — both pollute web queries and were the
+ *     main reason discovery used to return irrelevant noise or nothing.
+ *
  * Examples:
- *   - "DragonFruit Suppliers in Vietnam" (from name only)
- *   - "Agriculture companies in Vietnam — DragonFruit Suppliers" (combined)
- *   - "Software companies in San Francisco with 50-200 employees"
+ *   - industry="Cafes", location="Austin, TX"      → "Cafes in Austin, TX"
+ *   - name="DragonFruit Suppliers in Vietnam"      → "DragonFruit Suppliers in Vietnam"
+ *   - name="Saffron Bulb Suppliers", industry=null → "Saffron Bulb Suppliers"
  */
 function buildDiscoveryQuery(campaign: CampaignRow): string {
-  const parts: string[] = [];
+  const subject = campaign.targetIndustry?.trim() || campaign.name.trim();
+  if (!subject) return '';
 
-  // Use the campaign name as the primary search intent
-  parts.push(campaign.name);
-
-  // Add industry/location/size as context if not already in name
-  const name = campaign.name.toLowerCase();
-  if (campaign.targetIndustry && !name.includes(campaign.targetIndustry.toLowerCase())) {
-    parts.push(`(${campaign.targetIndustry})`);
+  const subjectLower = subject.toLowerCase();
+  const location = campaign.targetLocation?.trim();
+  if (location && !subjectLower.includes(location.toLowerCase())) {
+    return `${subject} in ${location}`;
   }
-  if (campaign.targetLocation && !name.includes(campaign.targetLocation.toLowerCase())) {
-    parts.push(`in ${campaign.targetLocation}`);
-  }
-  if (campaign.targetCompanySize && !name.toLowerCase().includes('employee') && !name.toLowerCase().includes('size')) {
-    parts.push(`(${campaign.targetCompanySize})`);
-  }
-
-  // Description adds extra context if present
-  if (campaign.description && campaign.description.length > 10) {
-    parts.push(`— ${campaign.description.slice(0, 200)}`);
-  }
-
-  return parts.join(' ').trim();
+  return subject;
 }
 
 /**
@@ -95,37 +92,27 @@ function buildDiscoveryQuery(campaign: CampaignRow): string {
  */
 function generateQueryVariations(primaryQuery: string, campaign: CampaignRow): string[] {
   const variations: string[] = [];
-  const name = campaign.name;
+  const subject = campaign.targetIndustry?.trim() || campaign.name.trim();
+  const location = campaign.targetLocation?.trim();
 
-  // Variation 1: "list of" + name (find directory/listicle pages)
-  variations.push(`list of ${name}`);
+  // Variation 1: "list of" + subject (find directory/listicle pages)
+  variations.push(`list of ${subject}${location ? ` in ${location}` : ''}`);
 
-  // Variation 2: "top" + name (find ranking pages)
-  variations.push(`top ${name}`);
+  // Variation 2: "top" + subject (find ranking pages)
+  variations.push(`top ${subject}${location ? ` in ${location}` : ''}`);
 
-  // Variation 3: "best" + name (find recommendation pages)
-  variations.push(`best ${name} companies`);
+  // Variation 3: "best" + subject + "companies"
+  variations.push(`best ${subject} companies${location ? ` in ${location}` : ''}`);
 
-  // Variation 4: name + "directory" or "database"
-  variations.push(`${name} directory`);
-
-  // Variation 5: If industry is known, try industry + "companies"
-  if (campaign.targetIndustry) {
-    variations.push(`${campaign.targetIndustry} companies${campaign.targetLocation ? ` in ${campaign.targetLocation}` : ''}`);
+  // Variation 4: subject + "near" + location (local SEO)
+  if (location) {
+    variations.push(`${subject} near ${location}`);
   }
 
-  // Variation 6: If location is known, try name + location
-  if (campaign.targetLocation) {
-    variations.push(`${name} ${campaign.targetLocation}`);
-  }
-
-  // Variation 7: name + "near me" (local SEO)
-  if (campaign.targetLocation) {
-    variations.push(`${name} near ${campaign.targetLocation}`);
-  }
-
-  // Deduplicate and return
-  return [...new Set(variations)].slice(0, 4);
+  // Deduplicate against the primary query and return the top 3
+  return [...new Set(variations)]
+    .filter((v) => v.toLowerCase() !== primaryQuery.toLowerCase())
+    .slice(0, 3);
 }
 
 /**
@@ -143,9 +130,15 @@ const DIRECTORY_DOMAIN_PATTERNS = [
   /(^|\.)(f6s|crunchbase|startupblink|clutch\.co|g2|capterra|producthunt|producthunt\.com|angel|angellist|wellfound|linkedin|facebook|twitter|x\.com|instagram|youtube|medium|substack|reddit|quora|glassdoor|indeed|zoominfo|apollo\.io|rocketreach|bloomberg|reuters|prnewswire|businesswire|globenewswire)\./i,
   /(^|\.)(techinasia|fintechnews|e27|vir|techcrunch|venturebeat|techround|techspot|innreg|growthonomics|consultancy\.[a-z]{2,})\./i,
   /(^|\.)(forbes|cnbc|businesstimes|straitstimes|finextra|americanbanker|paymentsdive|bankingdive|fintechmagazine|thebanker|eu-startups|siliconcanals|sifted)\./i,
+  // Food/travel/local-guide media + review aggregators (frequent for local-business queries)
+  /(^|\.)(eater|thrillist|timeout|zagat|tripadvisor|yelp|foursquare|zomato|opentable|resy|grubhub|doordash|ubereats|postmates|seamless|delivery\.com|yellowpages|mapquest|waze|eventbrite)\./i,
+  /(^|\.)(wikipedia|wikimedia|wikivoyage|atlasobscura|onlyinyourstate|tripstodiscover|travel +leisure|travelandleisure|cntraveler|insider|buzzfeed|tastemade|delish|bonappetit|seriouseats|thetakeout|skift|afar|matadornetwork)\./i,
+  // Blog platforms / content farms
+  /(^|\.)(blogspot|wordpress|tumblr|weebly|wixsite|ghost\.io|squarespace|medium)\./i,
+  /(^|\.)(feedspot|blogarama|bloglovin|alltop|-pocket|pocket)\./i,
   // Subdomain/slug signals: blog.x.com, news.y.com, x.com/blog/…, x.com/top-10-…
-  /^(blog|news|magazine|insights|press|media|list|directory|compare|reviews?|resources?|guides?)\./i,
-  /\/(blog|news|magazine|insights|lists?|directory|compare|comparison|resources?|guides?)\//i,
+  /^(blog|news|magazine|insights|press|media|list|directory|compare|reviews?|resources?|guides?|stories|learn)\./i,
+  /\/(blog|news|magazine|insights|lists?|directory|compare|comparison|resources?|guides?|stories)\//i,
 ];
 const LISTICLE_TITLE_PATTERNS = [
   /\b(top|best|leading)\s+\d+\b/i,                                  // "Top 10 …", "Best 20 …"
@@ -155,6 +148,16 @@ const LISTICLE_TITLE_PATTERNS = [
   /\b(list of|directory|ranking|compared|comparison|alternatives|feature comparison|reviews and|pricing and)\b/i,
   /\b\d{4}\b\s*(reviews|comparison|guide|list|edition)/i,           // "2026 Reviews …"
   /[-–—|]\s*(updated|october|november|december|january|february|march|april|may|june|july|august|september)?\s*202[4-9]\s*[-–—|)]?\s*(\||$)/i,
+  /\(20\d{2}\)/i,                                                  // "… by Neighborhood (2026)"
+  // Editorial superlatives — a company homepage almost never titles itself this way
+  /\b(best|top|finest|ultimate|favorite|favourite|coziest|cozy|greatest|amazing|must-?visit|must-?try|hidden gems?)\b/i,
+  /\b(where to (find|get|buy|eat|drink)|guide to|spotlight|picks?\b|ranked|round-?up|roundup)\b/i,
+  /\b\d+\s+(picks|spots|places|ways|reasons|things)\b/i,             // "8 Picks Ranked", "12 places to…"
+  /\b(visited|to visit|to try|to check out|worth (the|a) |you need|we tried)\b/i,
+  // Delivery / aggregator pages ("… Delivery Menu | Order …")
+  /\b(delivery menu|order (online|now) ?(from|for)|menu and prices|near me)\b/i,
+  // Forum questions ("Coziest cafes in Austin?")
+  /\?\s*$/,
 ];
 
 function isDirectoryResult(title: string, url: string): boolean {
@@ -576,61 +579,37 @@ export async function POST(
         message: `Searching the web for: ${discoveryQuery.slice(0, 100)}`,
       });
 
-      // Primary: DuckDuckGo HTML search → Fallback: z-ai-web-dev-sdk web_search via discoverBusinesses
-      directDuckDuckGoSearch(discoveryQuery, 10)
+      // Primary: multi-engine web search (z-ai SDK gateway → DuckDuckGo).
+      // searchWeb caches engines that hard-fail (e.g. DDG is network-blocked
+      // in the sandbox), so the pipeline never burns minutes on timeouts.
+      searchWeb(discoveryQuery, 10)
         .then(async (searchResponse) => {
           if (aborted) return;
-          let results: SearchResult[] = searchResponse.success ? searchResponse.data : [];
+          const results: SearchResult[] = searchResponse.success ? searchResponse.data : [];
           if (!searchResponse.success) {
-            console.warn('[CampaignStream] DuckDuckGo search failed:', searchResponse.error);
-
-            // FALLBACK: Try z-ai-web-dev-sdk discoverBusinesses (web_search)
-            send('step_progress', {
-              stepIndex: 0,
-              message: 'DuckDuckGo failed, trying fallback web search…',
-              partialData: { candidateCount: 0 },
-            });
-            try {
-              const fallbackResult = await discoverBusinesses(
-                discoveryQuery,
-                campaign.targetLocation || undefined,
-                campaign.targetIndustry || undefined,
-              );
-              if (fallbackResult.success && Array.isArray(fallbackResult.data) && fallbackResult.data.length > 0) {
-                results = fallbackResult.data.map((r: { title?: string; url?: string; snippet?: string; name?: string; headline?: string }) => ({
-                  title: r.title || r.name || '',
-                  url: r.url || '',
-                  snippet: r.snippet || r.headline || '',
-                }));
-                console.log(`[CampaignStream] Fallback discoverBusinesses found ${results.length} results`);
-              } else {
-                console.warn('[CampaignStream] Fallback discoverBusinesses also returned no results');
-              }
-            } catch (fallbackErr) {
-              console.warn('[CampaignStream] Fallback search failed:', fallbackErr instanceof Error ? fallbackErr.message.slice(0, 100) : 'Unknown');
-            }
+            console.warn('[CampaignStream] Primary web search failed:', searchResponse.error);
           }
           send('step_progress', {
             stepIndex: 0,
-            message: `Found ${results.length} candidates from primary web search`,
+            message: `Found ${results.length} candidates from ${searchResponse.engine === 'none' ? 'web search' : searchResponse.engine}`,
             partialData: { candidateCount: results.length },
           });
 
-          // ── Multi-pass discovery: run 2 more query variations to find MORE leads ──
+          // ── Multi-pass discovery: run more query variations to find MORE leads ──
           // This dramatically increases lead count by finding companies the first
           // query missed (different phrasings, synonyms, locations).
           if (results.length < 20 && !aborted) {
             const queryVariations = generateQueryVariations(discoveryQuery, campaign);
-            for (let v = 0; v < Math.min(queryVariations.length, 2) && !aborted; v++) {
+            for (let v = 0; v < queryVariations.length && !aborted; v++) {
               const variation = queryVariations[v];
               send('step_progress', {
                 stepIndex: 0,
-                message: `Pass ${v + 2}/3: Searching "${variation.slice(0, 80)}…"`,
+                message: `Pass ${v + 2}/${queryVariations.length + 1}: Searching "${variation.slice(0, 80)}…"`,
                 partialData: { candidateCount: results.length },
               });
 
               try {
-                const variationResp = await directDuckDuckGoSearch(variation, 10);
+                const variationResp = await searchWeb(variation, 10);
                 if (variationResp.success && variationResp.data.length > 0) {
                   // Deduplicate against existing results by URL
                   const existingUrls = new Set(results.map(r => r.url));
@@ -647,31 +626,6 @@ export async function POST(
               } catch (err) {
                 console.warn(`[CampaignStream] Variation ${v + 1} failed:`, err);
               }
-
-              // Also try discoverBusinesses for this variation
-              if (!aborted) {
-                try {
-                  const fbResult = await discoverBusinesses(
-                    variation,
-                    campaign.targetLocation || undefined,
-                    campaign.targetIndustry || undefined,
-                  );
-                  if (fbResult.success && Array.isArray(fbResult.data) && fbResult.data.length > 0) {
-                    const existingUrls = new Set(results.map(r => r.url));
-                    const newFallback = fbResult.data
-                      .filter((r: { url?: string }) => !existingUrls.has(r.url || ''))
-                      .map((r: { title?: string; url?: string; snippet?: string; name?: string; headline?: string }) => ({
-                        title: r.title || r.name || '',
-                        url: r.url || '',
-                        snippet: r.snippet || r.headline || '',
-                      }));
-                    results.push(...newFallback);
-                    console.log(`[CampaignStream] Fallback variation ${v + 1} found ${newFallback.length} new results (total: ${results.length})`);
-                  }
-                } catch (err) {
-                  console.warn(`[CampaignStream] Fallback variation ${v + 1} failed:`, err);
-                }
-              }
             }
             send('step_progress', {
               stepIndex: 0,
@@ -681,7 +635,7 @@ export async function POST(
           }
 
           // Save each candidate as a basic Lead
-          const savedLeads: Array<LeadRow & { snippet: string }> = [];
+          const savedLeads: Array<LeadRow & { snippet: string; fromMining?: boolean }> = [];
           let newLeadCount = 0;
           const rejectedListicles: SearchResult[] = [];
           for (const result of results) {
@@ -699,13 +653,15 @@ export async function POST(
           }
 
           // ── LISTICLE MINING ──
-          // B2B queries surface "Top N" articles that the filter correctly
-          // rejects. When direct results yield too few real companies, mine
-          // those rejected pages for the actual companies they list.
-          if (savedLeads.length < 3 && rejectedListicles.length > 0 && !aborted) {
+          // B2B and local-business queries surface "Top N"/"Best …" articles
+          // that the filter correctly rejects as leads. Those articles are the
+          // RICHEST source of real company names, so always mine the top 2
+          // rejected pages for the actual companies they list (fast: one
+          // webRead + one LLM extraction each).
+          if (rejectedListicles.length > 0 && !aborted) {
             send('step_progress', {
               stepIndex: 0,
-              message: `Direct results were mostly directories — mining ${rejectedListicles.length} listicle page(s) for real companies…`,
+              message: `Mining ${rejectedListicles.length} listicle page(s) for the real companies they list…`,
               partialData: { candidateCount: savedLeads.length },
             });
             console.log(`[CampaignStream] Mining ${rejectedListicles.length} listicles for real companies`);
@@ -722,7 +678,7 @@ export async function POST(
                   sourceUrl: listicle.url,
                 });
                 if (saved) {
-                  savedLeads.push({ ...saved.lead, snippet: c.description || listicle.snippet });
+                  savedLeads.push({ ...saved.lead, snippet: c.description || listicle.snippet, fromMining: true });
                   if (saved.isNew) newLeadCount++;
                 }
               }
@@ -796,7 +752,13 @@ export async function POST(
           }
 
           // ── Phase 2: ENRICHMENT (top N candidates) ──
-          const toEnrich = savedLeads.slice(0, enrichCount);
+          // Enrichment priority: companies mined from listicles FIRST (they are
+          // real, verified companies by construction — name + website extracted
+          // from a curated article), then direct search results in rank order.
+          const toEnrich = [
+            ...savedLeads.filter((l) => l.fromMining),
+            ...savedLeads.filter((l) => !l.fromMining),
+          ].slice(0, enrichCount);
 
           // Mirror enrichment + qualification stages into AgentTask
           startStageTask(campaignId, 'data-enrichment', 'enrich', {

@@ -19,6 +19,7 @@ import { proxyRotator, USE_PROXY_ROTATION } from '@/lib/proxy-rotator';
 import { waitForRateLimit, releaseRateLimit, getSDK } from '@/lib/llm'; // Unified rate limiter + SDK with JWT auth
 import {
   directDuckDuckGoSearch,
+  searchWeb,
   directDuckDuckGoSiteSearch,
   directWebRead,
   type SearchResult as DirectSearchResult,
@@ -579,24 +580,26 @@ export async function exaSearch(query: string, numResults = 25): Promise<ToolRes
     }
   }
 
-  // ===== METHOD 0b (FALLBACK): DIRECT DuckDuckGo HTML fetch =====
-  // Bypasses Jina entirely. Uses fetchIPv4 to work around broken IPv6.
-  // This is the most reliable path when Exa is not configured: zero config, no API keys, no third-party deps.
+  // ===== METHOD 0b (FALLBACK): multi-engine web search (z-ai SDK gateway → DuckDuckGo) =====
+  // searchWeb tries the platform SDK gateway FIRST (fast + relevant) and only
+  // falls back to DuckDuckGo when the SDK is unavailable. Engines that
+  // hard-fail (e.g. DDG network-blocked in the sandbox) are auto-skipped for
+  // 10 minutes, so this never burns the old 15s-per-attempt DDG timeout.
   try {
-    const ddgResult = await directDuckDuckGoSearch(query, Math.min(numResults, 15));
-    if (ddgResult.success && ddgResult.data.length > 0) {
-      const results: SearchResult[] = ddgResult.data.map(r => ({
+    const webResult = await searchWeb(query, Math.min(numResults, 15));
+    if (webResult.success && webResult.data.length > 0) {
+      const results: SearchResult[] = webResult.data.map(r => ({
         title: r.title,
         url: r.url,
         snippet: r.snippet,
       }));
-      console.log(`[exaSearch] Direct DuckDuckGo returned ${results.length} results for "${query.slice(0, 60)}"`);
-      return makeResult(results, channel, 'Direct DuckDuckGo (no Jina)', JSON.stringify(results).slice(0, 2000));
+      console.log(`[exaSearch] ${webResult.engine} returned ${results.length} results for "${query.slice(0, 60)}"`);
+      return makeResult(results, channel, `searchWeb (${webResult.engine})`, JSON.stringify(results).slice(0, 2000));
     }
-    console.warn(`[exaSearch] Direct DuckDuckGo returned 0 results for "${query.slice(0, 60)}": ${ddgResult.error || 'no error'}`);
+    console.warn(`[exaSearch] searchWeb returned 0 results for "${query.slice(0, 60)}": ${webResult.error || 'no error'}`);
   } catch (error) {
     const msg = error instanceof Error ? error.message : 'Unknown error';
-    console.warn(`[exaSearch] Direct DuckDuckGo failed: ${msg.slice(0, 200)}`);
+    console.warn(`[exaSearch] searchWeb failed: ${msg.slice(0, 200)}`);
   }
 
   // ===== METHOD 1 (FALLBACK): DuckDuckGo HTML Search via Jina Reader =====
