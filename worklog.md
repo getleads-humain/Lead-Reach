@@ -1349,3 +1349,34 @@ Stage Summary:
 - DB schema 100% in sync with prisma schema; all historical data preserved
 - Workforce system self-healed: 14 agents seeded, OpsLoop running clean
 - Zero code changes needed — root cause was purely the rollback-restored DB snapshot
+
+---
+Task ID: 24
+Agent: Main Agent (Z.ai)
+Task: Leads ignored the campaign's main keywords (minor keywords drove search) — make discovery keyword-accurate end to end
+
+Root Cause (TWO bugs):
+- BUG 1 (query construction): buildDiscoveryQuery() in the campaign stream route prioritized targetIndustry over the campaign name. targetIndustry is a BROAD dropdown category ("Agriculture", "Technology"), while the user's MAIN keywords live in the campaign name ("Saffron Bulb Suppliers - High Yield Indoor Vertical Farming"). Proof from DB: that exact campaign searched for "Agriculture" and saved 100% junk leads (USDA, "QS World University Rankings for Agriculture", farming magazines, "12 Types of Agriculture" articles) — zero saffron suppliers. "Tech Startups in Singapore" + industry "Technology" returned Grab/Sea/Razer (big tech, not startups) because the query was just "Technology in Singapore".
+- BUG 2 (intent misclassification, enrichment silent failure): enrichment messages ("Research the company at <url>. ...") were classified by the rule-based intent classifier as build_icp (not research_url) whenever the message contained ICP trigger phrases like "target profile" — the orchestrator then built an ICP instead of researching the company → prospectData missing → lead stayed stage "new" with 0 score despite the pipeline showing "complete".
+
+Fixes:
+- NEW src/lib/campaign-query.ts — shared query logic for ALL pipeline entry points (SSE stream, POST /api/campaigns autoRun, run-pipeline route): resolveSearchSubject() = searchKeywords → campaign name (when specific) → targetIndustry; isGenericCampaignName() heuristic so label-names ("Task23 Test Campaign", "Q1 Outreach") still fall back to industry; buildDiscoveryQuery() appends location only when its primary token ("Dubai" of "Dubai, UAE") is not already in the subject; generateQueryVariations() uses the subject core + same location-dedupe.
+- KEYWORD-RELEVANCE FILTER: buildSubjectProfile() extracts head tokens (main keywords, weight 2) vs secondary tokens (weight 1) with light stemming + prefix matching (tech≈technology, brewery≈brewing); isRelevantSearchResult() rejects results scoring <2 BEFORE they are saved as leads. Location-only matches don't count. Fails OPEN when the subject has no distinctive tokens.
+- Prisma: Campaign.searchKeywords String? added (db push + client regenerate). POST /api/campaigns + PUT /api/campaigns/[id] accept it; new "Search Keywords" field in the Create Campaign dialog (helper text: main keywords drive web search; empty = campaign name) + badge in the campaign detail dialog.
+- intents.ts: new fast rule "URL anywhere in message + research verb → research_url (url extracted from body)" placed BEFORE the ICP keyword check — enrichment messages now classify research_url at 0.92 confidence via rules (also skips a 5-15s LLM call per lead). Bare-URL rule unchanged.
+- stream route: enrichment message reworded (no "target profile" phrasing) and now carries campaign targeting context ("main keywords: ..."); listicle mining hint passes the resolved subject; savedLeads deduped by lead ID (origin-normalization dupes inflated "discovered" counts and could waste enrichment slots).
+
+Verification:
+- Unit tests (scripts/test-campaign-query.ts): 32/32 PASS — subject resolution, generic-name fallback, location dedupe, variations, and the relevance filter against the REAL junk leads from the DB (USDA/rankings/magazines REJECTED; Sativus.com/Roco Saffron/Dutch Grown ACCEPTED; BBQ joint rejected for Vegan Bakeries via location-only match).
+- Intent tests (scripts/test-enrichment-intent.ts): enrichment message → research_url 0.92; ICP requests still build_icp; no regressions.
+- tsc: 212 errors, all pre-existing baseline (was 213) — zero in touched files.
+- LIVE E2E on production build (localhost:3000, Supabase session cookie): created "Saffron Bulb Suppliers E2E" with searchKeywords → SSE stream_open discoveryQuery = "saffron bulb suppliers crocus sativus" (NOT "Agriculture"); 4 search passes → 27 candidates → 11 distinct on-target leads (Sativus.com, Dutch Grown, Roco Saffron, Holland Bulb Farms, saffronbulbs.co.za, ADR Bulbs, Netherland Bulb — ZERO junk); enrichment of Sativus.com → intent=research_url in server log → lead enriched (stage enriched, score 54, industry, email maria@sativus.mx); second run verified savedLeads dedupe (discovered: 10, no duplicate entries) and enriched: 1.
+- "Accounting Firms in Dubai" + industry "Accounting" (no keywords): discoveryQuery = "Accounting Firms in Dubai" — the name drives the search; variations no longer duplicate the location ("list of Accounting Firms in Dubai", not "... in Dubai in Dubai, UAE"). Test campaign deleted after verification.
+- GET /api/campaigns/[id]/with-leads → 200 with 12 leads (original error path clean); GET /api/leads?campaignId → 200 with the same 12 leads (Leads section per campaign works).
+- Production build green (spawn-build), server restarted on the new build, health 200.
+
+Stage Summary:
+- Campaigns now search with the user's MAIN keywords: explicit Search Keywords field > campaign name > industry (fallback for label-style names only)
+- Off-topic results are rejected by the keyword-relevance filter before ever becoming leads
+- Enrichment intent fixed — leads actually get enriched (research_url), with campaign keyword context
+- E2E verified: saffron campaign went from 100% junk (USDA, university rankings) to 100% saffron bulb suppliers

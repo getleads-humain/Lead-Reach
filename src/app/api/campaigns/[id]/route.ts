@@ -11,7 +11,7 @@ export async function PUT(request: NextRequest, { params }: { params: Promise<{ 
       return NextResponse.json({ error: 'Campaign not found' }, { status: 404 });
     }
 
-    const allowedFields = ['name', 'description', 'status', 'targetIndustry', 'targetLocation', 'targetCompanySize', 'targetCriteria'];
+    const allowedFields = ['name', 'description', 'status', 'targetIndustry', 'targetLocation', 'targetCompanySize', 'targetCriteria', 'searchKeywords'];
     const updateData: Record<string, unknown> = {};
     for (const field of allowedFields) {
       if (body[field] !== undefined) {

@@ -19,6 +19,7 @@ export interface CampaignWithCounts {
   targetLocation: string | null;
   targetCompanySize: string | null;
   targetCriteria: string | null;
+  searchKeywords: string | null;
   leadsFound: number;
   leadsQualified: number;
   leadsContacted: number;

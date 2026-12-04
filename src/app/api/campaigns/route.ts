@@ -1,6 +1,7 @@
 import { db } from '@/lib/db';
 import { spawn } from 'child_process';
 import { NextRequest, NextResponse } from 'next/server';
+import { buildDiscoveryQuery } from '@/lib/campaign-query';
 
 /**
  * Validates that an ID contains only safe characters (UUID format).
@@ -180,6 +181,7 @@ export async function POST(request: NextRequest) {
       targetLocation,
       targetCompanySize,
       targetCriteria,
+      searchKeywords,
       autoRun = false,
       query: customQuery,
     } = body;
@@ -187,6 +189,10 @@ export async function POST(request: NextRequest) {
     if (!name) {
       return NextResponse.json({ error: 'Campaign name is required' }, { status: 400 });
     }
+
+    // Sanitize the explicit search keywords (main keywords for discovery)
+    const sanitizedKeywords =
+      typeof searchKeywords === 'string' ? searchKeywords.trim().slice(0, 300) : '';
 
     // Create the campaign
     const campaign = await db.campaign.create({
@@ -197,6 +203,7 @@ export async function POST(request: NextRequest) {
         targetLocation: targetLocation || null,
         targetCompanySize: targetCompanySize || null,
         targetCriteria: targetCriteria || null,
+        searchKeywords: sanitizedKeywords || null,
         status: 'active',
       },
       include: {
@@ -208,17 +215,11 @@ export async function POST(request: NextRequest) {
     if (autoRun) {
       const industry = campaign.targetIndustry || '';
       const location = campaign.targetLocation || '';
-      let query: string;
-
-      if (customQuery) {
-        query = customQuery;
-      } else if (industry && location) {
-        query = `${industry} companies in ${location}`;
-      } else if (industry) {
-        query = `${industry} companies`;
-      } else {
-        query = campaign.name;
-      }
+      // Shared query builder — searchKeywords → campaign name (main
+      // keywords) → targetIndustry. NEVER industry-first: that ignored
+      // the user's main keywords and produced off-topic leads.
+      const query: string =
+        customQuery || buildDiscoveryQuery(campaign) || campaign.name;
 
       // Spawn the worker process (completely detached)
       spawnPipelineWorker(campaign.id, query, industry, location);

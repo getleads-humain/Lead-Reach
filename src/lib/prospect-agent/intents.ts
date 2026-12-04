@@ -387,6 +387,26 @@ function ruleBasedClassification(
     };
   }
 
+  // URL ANYWHERE in the message + a research verb → research_url.
+  // Campaign enrichment messages look like "Research the company at
+  // https://example.com. <campaign context>" — the URL is not the first
+  // token, so the leading-URL rule above misses it and the LLM fallback
+  // used to misclassify these as build_icp (the message mentions
+  // campaigns/targeting), which produced NO prospect data.
+  const urlInBody = originalMsg.match(/https?:\/\/[^\s"'<>)]+/i);
+  const hasResearchVerb =
+    /\b(research|analyze|analyse|look up|tell me about|investigate|study|enrich|find info on|deep dive)\b/i.test(msg);
+  if (urlInBody && hasResearchVerb) {
+    return {
+      intent: 'research_url',
+      persona: 'scout',
+      confidence: 0.92,
+      reasoning: 'Message contains a URL and a research verb',
+      extractedEntities: { companyName: null, personName: null, url: urlInBody[0], industry: null, location: null },
+      clarifyingQuestion: null,
+    };
+  }
+
   // Add to pipeline keywords
   const addKeywords = ['add to lead', 'add to pipeline', 'convert to lead', 'save this lead', 'add this prospect', 'add to my leads'];
   if (addKeywords.some(k => msg.includes(k))) {

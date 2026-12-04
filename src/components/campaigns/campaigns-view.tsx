@@ -108,6 +108,7 @@ export function CampaignsView() {
   const [detailCampaign, setDetailCampaign] = useState<CampaignWithCounts | null>(null);
 
   const [formName, setFormName] = useState('');
+  const [formKeywords, setFormKeywords] = useState('');
   const [formDesc, setFormDesc] = useState('');
   const [formIndustry, setFormIndustry] = useState('');
   const [formLocation, setFormLocation] = useState('');
@@ -315,6 +316,7 @@ export function CampaignsView() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           name: formName,
+          searchKeywords: formKeywords,
           description: formDesc,
           targetIndustry: formIndustry,
           targetLocation: formLocation,
@@ -382,6 +384,7 @@ export function CampaignsView() {
 
   const resetForm = () => {
     setFormName('');
+    setFormKeywords('');
     setFormDesc('');
     setFormIndustry('');
     setFormLocation('');
@@ -813,6 +816,18 @@ export function CampaignsView() {
               />
             </div>
             <div className="space-y-2">
+              <Label className="text-foreground/80">Search Keywords</Label>
+              <Input
+                placeholder="e.g., saffron bulb suppliers, crocus sativus wholesale"
+                value={formKeywords}
+                onChange={(e) => setFormKeywords(e.target.value)}
+                className="bg-secondary/30 border-border/40 focus:border-emerald-500/30"
+              />
+              <p className="text-[11px] text-muted-foreground">
+                Main keywords the discovery agents will use to search the web. Leave empty to use the campaign name — results are filtered to match these keywords.
+              </p>
+            </div>
+            <div className="space-y-2">
               <Label className="text-foreground/80">Description</Label>
               <Textarea
                 placeholder="Describe the target audience and goals..."
@@ -913,6 +928,9 @@ export function CampaignsView() {
                   <Badge variant="outline" className={statusBadge(detailCampaign.status)}>
                     {detailCampaign.status}
                   </Badge>
+                  {detailCampaign.searchKeywords && (
+                    <Badge variant="outline" className="border-emerald-500/30 text-emerald-400 bg-emerald-500/5">{detailCampaign.searchKeywords}</Badge>
+                  )}
                   {detailCampaign.targetIndustry && (
                     <Badge variant="outline" className="border-border/30 text-muted-foreground">{detailCampaign.targetIndustry}</Badge>
                   )}

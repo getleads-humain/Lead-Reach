@@ -34,6 +34,13 @@ import {
 } from '@/lib/workforce/bridge';
 import { webRead } from '@/lib/agent-reach-bridge';
 import { callLLMForJSON } from '@/lib/llm';
+import {
+  buildDiscoveryQuery,
+  buildSubjectProfile,
+  generateQueryVariations,
+  isRelevantSearchResult,
+  resolveSearchSubject,
+} from '@/lib/campaign-query';
 
 export const maxDuration = 300;
 
@@ -46,6 +53,7 @@ interface CampaignRow {
   targetIndustry: string | null;
   targetLocation: string | null;
   targetCompanySize: string | null;
+  searchKeywords: string | null;
   status: string;
 }
 
@@ -56,64 +64,13 @@ interface LeadRow {
 }
 
 // ── Helpers ────────────────────────────────────────────────────────
-
-/**
- * Build a natural-language discovery query from campaign fields.
- *
- * Query quality directly determines lead quality, so keep it CLEAN:
- *   - Subject = targetIndustry when set (e.g. "Cafes"), otherwise the
- *     campaign name (users often type the intent into the name, e.g.
- *     "Saffron Bulb Suppliers").
- *   - Append the location when provided and not already part of the subject.
- *   - NEVER include the company size ("1-10" is a filter, not a search term)
- *     or the free-text description — both pollute web queries and were the
- *     main reason discovery used to return irrelevant noise or nothing.
- *
- * Examples:
- *   - industry="Cafes", location="Austin, TX"      → "Cafes in Austin, TX"
- *   - name="DragonFruit Suppliers in Vietnam"      → "DragonFruit Suppliers in Vietnam"
- *   - name="Saffron Bulb Suppliers", industry=null → "Saffron Bulb Suppliers"
- */
-function buildDiscoveryQuery(campaign: CampaignRow): string {
-  const subject = campaign.targetIndustry?.trim() || campaign.name.trim();
-  if (!subject) return '';
-
-  const subjectLower = subject.toLowerCase();
-  const location = campaign.targetLocation?.trim();
-  if (location && !subjectLower.includes(location.toLowerCase())) {
-    return `${subject} in ${location}`;
-  }
-  return subject;
-}
-
-/**
- * Generate query variations to find MORE leads that the primary query missed.
- * Uses synonyms, different phrasings, and directory-style queries.
- */
-function generateQueryVariations(primaryQuery: string, campaign: CampaignRow): string[] {
-  const variations: string[] = [];
-  const subject = campaign.targetIndustry?.trim() || campaign.name.trim();
-  const location = campaign.targetLocation?.trim();
-
-  // Variation 1: "list of" + subject (find directory/listicle pages)
-  variations.push(`list of ${subject}${location ? ` in ${location}` : ''}`);
-
-  // Variation 2: "top" + subject (find ranking pages)
-  variations.push(`top ${subject}${location ? ` in ${location}` : ''}`);
-
-  // Variation 3: "best" + subject + "companies"
-  variations.push(`best ${subject} companies${location ? ` in ${location}` : ''}`);
-
-  // Variation 4: subject + "near" + location (local SEO)
-  if (location) {
-    variations.push(`${subject} near ${location}`);
-  }
-
-  // Deduplicate against the primary query and return the top 3
-  return [...new Set(variations)]
-    .filter((v) => v.toLowerCase() !== primaryQuery.toLowerCase())
-    .slice(0, 3);
-}
+//
+// The discovery query + variations + keyword-relevance filtering are
+// centralized in @/lib/campaign-query (shared with the legacy worker
+// spawn paths). Query construction priority:
+//   searchKeywords → campaign name (main keywords) → targetIndustry
+// The old behaviour (industry first) ignored the user's main keywords
+// entirely — see campaign-query.ts for the full rationale.
 
 /**
  * Save a search result as a basic Lead row.
@@ -286,7 +243,7 @@ async function mineCompaniesFromListicle(
     const content = String(read.data.content).slice(0, 12000);
     const companies = await callLLMForJSON<MinedCompany[]>(
       'You extract real B2B company leads from "top N" listicle articles. Return ONLY a valid JSON array — no commentary.',
-      `From the following listicle article, extract up to 10 REAL companies being listed (NOT the publisher, NOT directories, NOT the article's own site). For each company provide its official website domain (e.g. "https://mailchimp.com") and a one-line description of what it does${industryHint ? `. The target industry is: ${industryHint}` : ''}.\n\nArticle content:\n${content}\n\nReturn a JSON array like: [{"companyName": "...", "website": "https://...", "description": "..."}]`,
+      `From the following listicle article, extract up to 10 REAL companies being listed (NOT the publisher, NOT directories, NOT the article's own site) that match the campaign's target keywords. For each company provide its official website domain (e.g. "https://mailchimp.com") and a one-line description of what it does${industryHint ? `. The campaign's target keywords are: ${industryHint} — only include companies relevant to them` : ''}.\n\nArticle content:\n${content}\n\nReturn a JSON array like: [{"companyName": "...", "website": "https://...", "description": "..."}]`,
       { temperature: 0.2 },
     );
     if (!Array.isArray(companies)) return [];
@@ -466,6 +423,7 @@ export async function POST(
       targetIndustry: true,
       targetLocation: true,
       targetCompanySize: true,
+      searchKeywords: true,
       status: true,
     },
   });
@@ -634,11 +592,43 @@ export async function POST(
             });
           }
 
-          // Save each candidate as a basic Lead
+          // ── KEYWORD-RELEVANCE FILTER ──
+          // The user's MAIN keywords (searchKeywords / campaign name) must
+          // drive lead discovery. Results that match none of the main
+          // keywords — the off-topic noise a broad query surfaces (USDA for
+          // "Saffron Bulb Suppliers", university rankings for "Agriculture")
+          // — are rejected BEFORE being saved as leads.
+          const subjectProfile = buildSubjectProfile(
+            resolveSearchSubject(campaign),
+            campaign.targetLocation,
+          );
+          let filteredIrrelevant = 0;
+          let relevantResults = results;
+          if (subjectProfile.headTokens.length > 0 && results.length > 0) {
+            relevantResults = results.filter((r) => isRelevantSearchResult(r, subjectProfile));
+            filteredIrrelevant = results.length - relevantResults.length;
+            if (filteredIrrelevant > 0) {
+              console.log(
+                `[CampaignStream] Relevance filter: kept ${relevantResults.length}/${results.length}` +
+                  ` (keywords: ${subjectProfile.headTokens.join(', ')})`,
+              );
+              send('step_progress', {
+                stepIndex: 0,
+                message: `Keyword filter: kept ${relevantResults.length} of ${results.length} candidates matching "${subjectProfile.headTokens.join(', ')}"`,
+                partialData: { candidateCount: relevantResults.length, filteredIrrelevant },
+              });
+            }
+          }
+
+          // Save each candidate as a basic Lead. Dedupe by lead ID — the
+          // same company can surface in multiple search passes and via
+          // listicle mining (website origin normalization maps different
+          // result URLs to the same lead row).
           const savedLeads: Array<LeadRow & { snippet: string; fromMining?: boolean }> = [];
+          const seenLeadIds = new Set<string>();
           let newLeadCount = 0;
           const rejectedListicles: SearchResult[] = [];
-          for (const result of results) {
+          for (const result of relevantResults) {
             if (aborted) return;
             // Keep the top 2 directory/listicle pages for mining instead of saving
             if (isDirectoryResult(result.title, result.url)) {
@@ -647,7 +637,10 @@ export async function POST(
             }
             const saved = await saveCandidateAsLead(campaignId, result);
             if (saved) {
-              savedLeads.push({ ...saved.lead, snippet: result.snippet });
+              if (!seenLeadIds.has(saved.lead.id)) {
+                seenLeadIds.add(saved.lead.id);
+                savedLeads.push({ ...saved.lead, snippet: result.snippet });
+              }
               if (saved.isNew) newLeadCount++;
             }
           }
@@ -665,9 +658,10 @@ export async function POST(
               partialData: { candidateCount: savedLeads.length },
             });
             console.log(`[CampaignStream] Mining ${rejectedListicles.length} listicles for real companies`);
+            const miningHint = resolveSearchSubject(campaign);
             for (const listicle of rejectedListicles) {
               if (aborted) return;
-              const mined = await mineCompaniesFromListicle(listicle.url, campaign.targetIndustry || '');
+              const mined = await mineCompaniesFromListicle(listicle.url, miningHint);
               console.log(`[CampaignStream] Mined ${mined.length} companies from ${listicle.url.slice(0, 60)}`);
               for (const c of mined) {
                 if (aborted) return;
@@ -678,7 +672,10 @@ export async function POST(
                   sourceUrl: listicle.url,
                 });
                 if (saved) {
-                  savedLeads.push({ ...saved.lead, snippet: c.description || listicle.snippet, fromMining: true });
+                  if (!seenLeadIds.has(saved.lead.id)) {
+                    seenLeadIds.add(saved.lead.id);
+                    savedLeads.push({ ...saved.lead, snippet: c.description || listicle.snippet, fromMining: true });
+                  }
                   if (saved.isNew) newLeadCount++;
                 }
               }
@@ -703,6 +700,8 @@ export async function POST(
           completeStageTask(campaignId, 'prospect-discovery', {
             query: discoveryQuery,
             candidatesFound: results.length,
+            candidatesRelevant: relevantResults.length,
+            filteredIrrelevant,
             leadsSaved: savedLeads.length,
             newLeads: newLeadCount,
             leads: savedLeads.map(l => ({ id: l.id, companyName: l.companyName, website: l.website })),
@@ -796,10 +795,22 @@ export async function POST(
 
             // Build an enrichment message for the orchestrator
             // Use the website URL as the primary signal so the orchestrator
-            // runs the research_url intent path
+            // runs the research_url intent path (the intent classifier has a
+            // fast rule for "research verb + URL in message"). Include the
+            // campaign's TARGETING CONTEXT so the orchestrator researches
+            // with the campaign's keywords in mind.
+            // NOTE: wording matters — phrases like "target profile" trigger
+            // the build_icp intent classifier and the enrichment silently
+            // produces no prospect data. Keep the wording research-focused.
+            const campaignSubject = resolveSearchSubject(campaign);
+            const targetingContext =
+              `This is a lead in the campaign "${campaign.name}"` +
+              `${campaignSubject ? ` (main keywords: ${campaignSubject})` : ''}` +
+              `${campaign.targetLocation ? `, location focus: ${campaign.targetLocation}` : ''}.` +
+              ` While researching, confirm the company is relevant to those keywords.`;
             const enrichmentMessage = lead.website
-              ? `Research the company at ${lead.website}. Focus on: industry, employees, contact info (email/phone), CEO, headquarters location, social media profiles, tech stack, and recent news. The company name is "${lead.companyName}".`
-              : `Research the company "${lead.companyName}". Focus on: industry, employees, contact info (email/phone), CEO, headquarters location, social media profiles, tech stack, and recent news.`;
+              ? `Research the company at ${lead.website}. ${targetingContext} Focus on: industry, employees, contact info (email/phone), CEO, headquarters location, social media profiles, tech stack, and recent news. The company name is "${lead.companyName}".`
+              : `Research the company "${lead.companyName}". ${targetingContext} Focus on: industry, employees, contact info (email/phone), CEO, headquarters location, social media profiles, tech stack, and recent news.`;
 
             // Forward orchestrator events with enrichment context
             const onOrchestratorEvent = (event: OrchestratorEvent) => {

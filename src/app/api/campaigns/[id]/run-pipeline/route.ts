@@ -1,6 +1,7 @@
 import { db } from '@/lib/db';
 import { spawn } from 'child_process';
 import { NextRequest, NextResponse } from 'next/server';
+import { buildDiscoveryQuery } from '@/lib/campaign-query';
 
 const runningPipelines = new Set<string>();
 
@@ -58,17 +59,10 @@ export async function POST(
 
     const industry = campaign.targetIndustry || '';
     const location = campaign.targetLocation || '';
-    let query: string;
-
-    if (body.query) {
-      query = body.query;
-    } else if (industry && location) {
-      query = `${industry} companies in ${location}`;
-    } else if (industry) {
-      query = `${industry} companies`;
-    } else {
-      query = campaign.name;
-    }
+    // Shared query builder — searchKeywords → campaign name (main
+    // keywords) → targetIndustry. See @/lib/campaign-query for rationale.
+    const query: string =
+      body.query || buildDiscoveryQuery(campaign) || campaign.name;
 
     runningPipelines.add(campaignId);
 
