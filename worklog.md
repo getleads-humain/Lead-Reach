@@ -1479,3 +1479,20 @@ Work Log:
 Stage Summary:
 - Alert #533 root-caused and fixed; both CI ratchet gates verified green locally; commit 47a6226 rebased linear and push-ready
 - Push pending solely on PAT re-provision (add GITHUB_TOKEN to .env, then `bash scripts/git-push-now.sh`); CodeQL will auto-close #533 on the next default-branch analysis after the push
+
+---
+Task ID: 28 (completion)
+Agent: Main Agent (Z.ai)
+Task: Push codeql #533 fix after PAT re-provision
+
+Work Log:
+- PAT re-provisioned by user (repo+workflow scope) → stored in .env GITHUB_TOKEN, credential store re-wired (mode 600) via git-push-now.sh.
+- PUSHED 4 commits to origin/main (696fca5 → 09c3fd0): worklog(task27) dedup, fix(codeql) #533 unused-import removal (47a6226), worklog(task28), checkpoint. Local == remote, linear history.
+- VERIFIED ON GITHUB (API): CI on 09c3fd0 = success (lint ratchet 119, tsc ratchet 205, build hard gate), CodeQL Security Analysis = success, Pages = success.
+- ALERT #533 AUTO-CLOSED: state now "fixed" after the default-branch analysis; open code-scanning alerts = ZERO. Code Scanning panel fully clean.
+- WIKI: still not initialized in the web UI (sync-wiki.sh reports repo-does-not-exist). All 12 pages remain ready at docs/wiki/; one manual click ("Create the first page" at /wiki) remains the only pending item.
+
+Stage Summary:
+- Code Scanning alerts: 0 (was 1). All three workflows green on the new head.
+- Push pipeline fully operational again on the fresh PAT.
+- Sole remaining manual step anywhere: wiki initialization click (platform limitation — cannot be done programmatically).
