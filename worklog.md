@@ -1462,3 +1462,20 @@ Stage Summary:
 - sync-wiki.sh gives a permanent one-command publishing path
 - Autopublish armed: initialization → automatic publication within ~10 minutes (or instantly on request)
 - Only manual step: initializing the wiki with one saved page in the GitHub web UI
+
+---
+Task ID: 28
+Agent: Main Agent (Z.ai)
+Task: Fix Code Scanning alert #533 — unused import in src/lib/agent-reach-bridge.ts
+
+Work Log:
+- ALERT: CodeQL js/unused-local-variable flagged the direct-search import block at src/lib/agent-reach-bridge.ts:20.
+- ANALYSIS: of the 5 imported symbols, only searchWeb (6 refs) and directWebRead (4 refs) are used in the module body; directDuckDuckGoSearch, directDuckDuckGoSiteSearch, and type SearchResult as DirectSearchResult appear solely in the import statement. Verified the module does not re-export any of them (only crawl4aiEnsureService, executeCrawl4AIOperation, AgentReachToolkitType are exported) and no other file references these symbols via agent-reach-bridge — zero downstream impact.
+- FIX: import block collapsed to `import { searchWeb, directWebRead } from '@/lib/direct-search'` (1 insertion, 7 deletions).
+- GATES: full ratchet validation as CI runs it — lint 119/119 PASS, tsc 205/205 PASS (both exactly at baseline; the unused imports were CodeQL-only findings, ESLint's rule set never counted them).
+- REBASE: origin/main had diverged (remote 696fca5 worklog(task27) from a parallel container vs local 021c0fc — identical worklog content, differing only in workforce-snapshot.json + file modes). Rebased cleanly; history linear: 696fca5 → abd62f9 (worklog+snapshot) → 47a6226 (this fix). Push-ready, ahead 2 behind 0.
+- BLOCKER (recurring): the container recycle between sessions again wiped GITHUB_TOKEN from .env and the git credential store (same as the Task 25→26 incident). Exhaustive re-check: no GITHUB_TOKEN in .env or environment, no ~/.git-credentials, no gh CLI, only placeholder strings in script comments. The commit cannot reach GitHub until the PAT is re-provisioned.
+
+Stage Summary:
+- Alert #533 root-caused and fixed; both CI ratchet gates verified green locally; commit 47a6226 rebased linear and push-ready
+- Push pending solely on PAT re-provision (add GITHUB_TOKEN to .env, then `bash scripts/git-push-now.sh`); CodeQL will auto-close #533 on the next default-branch analysis after the push
