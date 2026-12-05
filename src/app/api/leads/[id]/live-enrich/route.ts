@@ -1,28 +1,42 @@
 /**
- * Live Enrich Lead — Real-time enrichment pipeline with tier upgrade targeting
+ * Live Enrich Lead — REAL streaming enrichment pipeline (SSE)
  * ==============================================================================
  * POST /api/leads/[id]/live-enrich
  *
- * The core engine for the "Live Enrich" feature. It:
- * 1. Runs a multi-step enrichment pipeline live
- * 2. At each step, returns intermediate results for real-time UI updates
- * 3. Targets "super_hot" tier as the final goal
- * 4. Applies smart tier upgrades based on enrichment results
- * 5. Tracks pipeline health metrics
+ * Streams Server-Sent Events as each phase executes, so the UI shows
+ * genuine live progress (no simulated client-side streaming):
  *
- * Pipeline Steps:
- *   Phase 1: Data Gathering (web research + field inference)
- *   Phase 2: BANT Analysis (Budget, Authority, Need, Timeline)
- *   Phase 3: Deep Scoring (5-dimension qualification)
- *   Phase 4: Tier Upgrade Engine (analyzes gaps & applies upgrades)
- *   Phase 5: Action Synthesis (generates next steps + outreach)
+ *   event: step     → { step, phase, label, status, result?, fieldsUpdated?, ... }
+ *   event: done     → { tierUpgrade, finalLead, pipelineHealth, steps }
+ *   event: error    → { error, steps }
+ *
+ * Pipeline (all writes whitelisted + deterministic scoring):
+ *   Phase 1: Data Gathering (Exa web search + page read + field fill)
+ *   Phase 2: BANT Analysis (persisted to bant* columns)
+ *   Phase 3: Deep Scoring (4 LLM dimensions + deterministic dataCompleteness)
+ *   Phase 4: Gap-Fill Tier Upgrade (targeted contact research — the score
+ *            only moves when REAL new data lands, never by LLM decree)
+ *   Phase 5: Action Synthesis (notes, marker-safe)
  */
 
-import { NextRequest, NextResponse } from 'next/server';
+import { NextRequest } from 'next/server';
 import { db } from '@/lib/db';
 import { callLLMForJSON, MODEL_PRIMARY } from '@/lib/llm';
+import { exaSearch, webRead } from '@/lib/agent-reach-bridge';
+import {
+  FILLABLE_FIELDS,
+  CONTACT_FIELDS,
+  TIER_ORDER,
+  clampScore,
+  computeDataCompleteness,
+  compositeScore,
+  getTierForScore,
+  nextStage,
+  sanitizeEnrichmentPayload,
+  tierIndex,
+} from '@/lib/leads/scoring';
 
-export const maxDuration = 180;
+export const maxDuration = 300;
 export const dynamic = 'force-dynamic';
 
 // ============================================================
@@ -53,156 +67,70 @@ interface TierUpgradeResult {
   recommendedActions: string[];
 }
 
-interface LiveEnrichResult {
-  leadId: string;
-  steps: LiveEnrichStep[];
-  tierUpgrade: TierUpgradeResult;
-  finalLead: Record<string, unknown>;
-  pipelineHealth: {
-    dataCompletenessBefore: number;
-    dataCompletenessAfter: number;
-    fieldsEnriched: number;
-    scoreImprovement: number;
-    tierUpgradeAchieved: boolean;
-    pipelineEfficiency: number;
-  };
-}
-
-// ============================================================
-// Tier Upgrade Logic
-// ============================================================
-
-const TIER_ORDER = ['unqualified', 'cold', 'warm', 'hot', 'super_hot'];
-
-function getTierForScore(score: number): string {
-  if (score >= 88) return 'super_hot';
-  if (score >= 70) return 'hot';
-  if (score >= 45) return 'warm';
-  if (score >= 25) return 'cold';
-  return 'unqualified';
-}
-
 function getUpgradePath(currentTier: string, targetTier: string): string[] {
-  const startIdx = TIER_ORDER.indexOf(currentTier);
-  const endIdx = TIER_ORDER.indexOf(targetTier);
-  if (startIdx === -1 || endIdx === -1 || startIdx >= endIdx) return [];
+  const startIdx = tierIndex(currentTier);
+  const endIdx = tierIndex(targetTier);
+  if (startIdx >= endIdx) return [];
   return TIER_ORDER.slice(startIdx + 1, endIdx + 1);
 }
 
 // ============================================================
-// Main Handler
+// Web research (Exa-backed, proven working path)
 // ============================================================
 
-export async function POST(
-  request: NextRequest,
-  { params }: { params: Promise<{ id: string }> }
-) {
-  const { id: leadId } = await params;
-  if (!leadId) {
-    return NextResponse.json({ error: 'Lead ID is required' }, { status: 400 });
-  }
+async function researchCompany(lead: Record<string, unknown>): Promise<{ text: string; sources: number }> {
+  const queries: string[] = [
+    `${lead.companyName} ${lead.industry || ''} company revenue employees headquarters`.trim(),
+    `${lead.companyName} CEO founder leadership team email contact linkedin`.trim(),
+  ];
+  const chunks: string[] = [];
+  let sources = 0;
 
-  const lead = await db.lead.findUnique({ where: { id: leadId } });
-  if (!lead) {
-    return NextResponse.json({ error: 'Lead not found' }, { status: 404 });
-  }
-
-  const body = await request.json().catch(() => ({})) as {
-    targetTier?: string;
-    phases?: number[];
-  };
-
-  const targetTier = body.targetTier || 'super_hot';
-  const steps: LiveEnrichStep[] = [];
-  let updatedLead = lead as Record<string, unknown>;
-
-  const dataCompletenessBefore = lead.dataCompleteness || 0;
-  const scoreBefore = lead.leadScore || 0;
-  const tierBefore = lead.leadTier || 'unqualified';
-
-  try {
-    // ─── PHASE 1: Data Gathering ────────────────────────────────
-    const step1: LiveEnrichStep = {
-      step: 'data_gathering',
-      phase: 1,
-      label: 'Data Gathering & Web Research',
-      status: 'running',
-      timestamp: new Date().toISOString(),
-    };
-    steps.push(step1);
-
-    let webData = '';
+  for (const q of queries) {
     try {
-      const zai = await (await import('z-ai-web-dev-sdk')).default.create();
-
-      const searchQuery = `${lead.companyName} ${lead.industry || ''} company revenue employees contacts decision makers`;
-      const searchResults = await zai.functions.invoke('web_search', {
-        query: searchQuery.slice(0, 200),
-        num: 8,
-      });
-
-      if (Array.isArray(searchResults) && searchResults.length > 0) {
-        webData = searchResults
-          .slice(0, 6)
-          .map((r: { name?: string; snippet?: string; url?: string }) =>
-            `${r.name || ''}: ${r.snippet || ''}`
-          )
-          .join('\n');
+      const res = await exaSearch(q.slice(0, 200), 6);
+      if (res.success && res.data.length > 0) {
+        sources += res.data.length;
+        chunks.push(
+          res.data.slice(0, 5).map(r => `${r.title}: ${r.snippet}`).join('\n'),
+        );
       }
+    } catch { /* search is best-effort */ }
+  }
 
-      if (lead.website) {
-        try {
-          const webReadResult = await zai.functions.invoke('page_reader', {
-            url: lead.website,
-          }) as { content?: string } | null;
-          if (webReadResult && typeof webReadResult === 'object' && 'content' in webReadResult) {
-            webData += '\n' + (webReadResult as { content: string }).content.slice(0, 4000);
-          }
-        } catch { /* continue */ }
+  if (lead.website) {
+    try {
+      const page = await webRead(String(lead.website), 'text');
+      if (page.success && page.data.content) {
+        chunks.push(`--- WEBSITE ---\n${page.data.content.slice(0, 3500)}`);
+        sources += 1;
       }
+    } catch { /* page read is best-effort */ }
+  }
 
-      const contactSearch = await zai.functions.invoke('web_search', {
-        query: `${lead.companyName} CEO CTO VP director contact email linkedin`,
-        num: 5,
-      });
-      if (Array.isArray(contactSearch) && contactSearch.length > 0) {
-        webData += '\n\n--- Contact Intelligence ---\n' +
-          contactSearch.slice(0, 3)
-            .map((r: { name?: string; snippet?: string }) => `${r.name || ''}: ${r.snippet || ''}`)
-            .join('\n');
-      }
+  return { text: chunks.join('\n\n'), sources };
+}
 
-      step1.status = 'completed';
-      step1.result = `Gathered data from ${Array.isArray(searchResults) ? searchResults.length : 0}+ sources`;
-      step1.data = { searchResultsCount: Array.isArray(searchResults) ? searchResults.length : 0 };
-    } catch (err) {
-      console.warn('[live-enrich] Web research failed:', err);
-      step1.status = 'completed';
-      step1.result = 'Web research partially unavailable — using AI knowledge';
-    }
+// ============================================================
+// Field-fill pass (shared by Phase 1 & Phase 4)
+// ============================================================
 
-    // ─── Fill Missing Fields ──────────────────────────────────
-    const fillableFields = [
-      'industry', 'subIndustry', 'website', 'hqAddress', 'city', 'stateProvince',
-      'country', 'postalCode', 'phoneMain', 'generalEmail', 'supportEmail',
-      'ceoName', 'ceoEmail', 'keyContactName', 'keyContactTitle', 'keyContactEmail',
-      'employeeCount', 'revenueEstimate', 'foundingYear', 'ownershipType',
-      'linkedinUrl', 'techStack', 'naicsCode', 'sicCode',
-      'legalName', 'twitterHandle', 'facebookPage',
-    ];
+async function fillMissingFields(
+  leadId: string,
+  lead: Record<string, unknown>,
+  webData: string,
+  focus: 'all' | 'contacts',
+): Promise<{ fieldsFilled: string[]; updatedLead: Record<string, unknown> }> {
+  const allowed = focus === 'contacts' ? CONTACT_FIELDS : FILLABLE_FIELDS;
+  const emptyFields = allowed.filter(f => !lead[f]);
 
-    const emptyFields = fillableFields.filter(
-      field => !updatedLead[field]
-    );
+  if (emptyFields.length === 0) return { fieldsFilled: [], updatedLead: lead };
 
-    let fieldsFilled: string[] = [];
-    if (emptyFields.length > 0) {
-      try {
-        const enrichedData = await callLLMForJSON<Record<string, unknown>>(
-          `You are a B2B data enrichment specialist for a lead generation platform. Fill in the missing fields for this company using the provided web research data and your knowledge. Return ONLY a valid JSON object with the field names as keys. Use null for fields you absolutely cannot determine. Be factual — do NOT make up data. Prioritize contact information, decision-maker names, and firmographic details.`,
-          `COMPANY: ${lead.companyName}
+  const enriched = await callLLMForJSON<Record<string, unknown>>(
+    `You are a B2B data enrichment specialist for a lead generation platform. Fill in the missing fields for this company using the provided web research data and your knowledge. Return ONLY a valid JSON object with the field names as keys. Use null for fields you absolutely cannot determine — do NOT invent data. Prioritize contact information, decision-maker names, and firmographic details.`,
+    `COMPANY: ${lead.companyName}
 CURRENT DATA:
-${fillableFields.filter(f => updatedLead[f]).map(f => `${f}: ${updatedLead[f]}`).join('\n')}
+${allowed.filter(f => lead[f]).map(f => `${f}: ${lead[f]}`).join('\n')}
 
 WEB RESEARCH:
 ${webData || 'No web data available — use your training knowledge'}
@@ -210,59 +138,117 @@ ${webData || 'No web data available — use your training knowledge'}
 MISSING FIELDS TO FILL:
 ${emptyFields.join(', ')}
 
-IMPORTANT: For contact information, prioritize finding C-level executives (CEO, CTO, VP Sales, VP Marketing) and their email patterns. Include LinkedIn URLs when possible.
+IMPORTANT: For contact information, prioritize finding C-level executives (CEO, CTO, VP Sales, VP Marketing) and their emails. Include LinkedIn URLs when possible.
 
 Return a JSON object with ONLY these missing fields as keys.`,
-          { temperature: 0.2, maxTokens: 3000, model: MODEL_PRIMARY, thinkingBudget: 'standard' }
-        );
+    { temperature: 0.2, maxTokens: 3000, model: MODEL_PRIMARY, thinkingBudget: 'standard' },
+  );
 
-        if (enrichedData) {
-          const updateData: Record<string, unknown> = { enrichedAt: new Date() };
+  if (!enriched) return { fieldsFilled: [], updatedLead: lead };
 
-          for (const [key, value] of Object.entries(enrichedData)) {
-            if (value !== null && value !== undefined && value !== '' && emptyFields.includes(key)) {
-              updateData[key] = value;
-              fieldsFilled.push(key);
-            }
-          }
+  // Whitelist guard: only empty + allowed columns ever reach Prisma
+  const payload = sanitizeEnrichmentPayload(lead, enriched, allowed);
+  if (Object.keys(payload).length === 0) return { fieldsFilled: [], updatedLead: lead };
 
-          if (fieldsFilled.length > 0) {
-            updatedLead = await db.lead.update({
-              where: { id: leadId },
-              data: updateData,
-            }) as Record<string, unknown>;
-          }
+  const updatedLead = (await db.lead.update({
+    where: { id: leadId },
+    data: { ...payload, enrichedAt: new Date() },
+  })) as unknown as Record<string, unknown>;
 
-          step1.fieldsUpdated = fieldsFilled;
-          step1.result = `Gathered data + filled ${fieldsFilled.length} fields: ${fieldsFilled.join(', ')}`;
+  return { fieldsFilled: Object.keys(payload), updatedLead };
+}
+
+// ============================================================
+// Main Handler — SSE stream
+// ============================================================
+
+export async function POST(
+  request: NextRequest,
+  { params }: { params: Promise<{ id: string }> },
+) {
+  const { id: leadId } = await params;
+  if (!leadId) {
+    return new Response(JSON.stringify({ error: 'Lead ID is required' }), {
+      status: 400,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  }
+
+  const lead = await db.lead.findUnique({ where: { id: leadId } });
+  if (!lead) {
+    return new Response(JSON.stringify({ error: 'Lead not found' }), {
+      status: 404,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  }
+
+  const body = await request.json().catch(() => ({})) as { targetTier?: string };
+  const targetTier = body.targetTier || 'super_hot';
+
+  const encoder = new TextEncoder();
+  const steps: LiveEnrichStep[] = [];
+
+  const stream = new ReadableStream({
+    async start(controller) {
+      const send = (event: string, data: unknown) => {
+        controller.enqueue(encoder.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`));
+      };
+
+      // step helper — tracks + streams a step's state
+      const trackStep = (step: LiveEnrichStep) => {
+        const existing = steps.find(s => s.step === step.step);
+        if (existing) {
+          Object.assign(existing, step, { timestamp: new Date().toISOString() });
+          send('step', existing);
+          return existing;
         }
-      } catch (err) {
-        console.warn('[live-enrich] Fill fields failed:', err);
-      }
-    }
+        step.timestamp = new Date().toISOString();
+        steps.push(step);
+        send('step', step);
+        return step;
+      };
 
-    // ─── PHASE 2: BANT Analysis ────────────────────────────────
-    const step2: LiveEnrichStep = {
-      step: 'bant_analysis',
-      phase: 2,
-      label: 'BANT Qualification Analysis',
-      status: 'running',
-      timestamp: new Date().toISOString(),
-    };
-    steps.push(step2);
+      let updatedLead = lead as unknown as Record<string, unknown>;
 
-    try {
-      const bantResult = await callLLMForJSON<{
-        budget: { score: number; evidence: string; gap: string };
-        authority: { score: number; evidence: string; gap: string };
-        need: { score: number; evidence: string; gap: string };
-        timeline: { score: number; evidence: string; gap: string };
-        overallBANTScore: number;
-        keyInsight: string;
-        upgradePotential: string;
-      }>(
-        `You are a B2B sales qualification expert. Analyze this lead using the BANT framework. Be thorough and insightful — identify specific signals that could upgrade this lead to a higher tier. Return ONLY valid JSON.`,
-        `LEAD PROFILE:
+      const dataCompletenessBefore = lead.dataCompleteness || 0;
+      const scoreBefore = lead.leadScore || 0;
+      const tierBefore = lead.leadTier || 'unqualified';
+
+      try {
+        // ─── PHASE 1: Data Gathering ────────────────────────────────
+        const step1 = trackStep({
+          step: 'data_gathering', phase: 1, label: 'Data Gathering & Web Research', status: 'running',
+        });
+
+        const { text: webData, sources } = await researchCompany(updatedLead);
+
+        const fill1 = await fillMissingFields(leadId, updatedLead, webData, 'all');
+        updatedLead = fill1.updatedLead;
+
+        step1.status = 'completed';
+        step1.fieldsUpdated = fill1.fieldsFilled;
+        step1.result = fill1.fieldsFilled.length > 0
+          ? `Researched ${sources} sources — filled ${fill1.fieldsFilled.length} fields: ${fill1.fieldsFilled.join(', ')}`
+          : `Researched ${sources} sources — all trackable fields already filled`;
+        step1.data = { sources };
+        trackStep(step1);
+
+        // ─── PHASE 2: BANT Analysis (persisted) ─────────────────────
+        const step2 = trackStep({
+          step: 'bant_analysis', phase: 2, label: 'BANT Qualification Analysis', status: 'running',
+        });
+
+        try {
+          const bant = await callLLMForJSON<{
+            budget: { score: number; evidence: string; gap: string };
+            authority: { score: number; evidence: string; gap: string };
+            need: { score: number; evidence: string; gap: string };
+            timeline: { score: number; evidence: string; gap: string };
+            overallBANTScore: number;
+            keyInsight: string;
+          }>(
+            `You are a B2B sales qualification expert. Analyze this lead using the BANT framework. Base every judgment on the actual data provided — never invent evidence. Return ONLY valid JSON.`,
+            `LEAD PROFILE:
 Company: ${updatedLead.companyName}
 Industry: ${updatedLead.industry || 'Unknown'}
 Employees: ${updatedLead.employeeCount || 'Unknown'}
@@ -272,57 +258,56 @@ CEO: ${updatedLead.ceoName || 'Unknown'}
 Website: ${updatedLead.website || 'Unknown'}
 Tech Stack: ${updatedLead.techStack || 'Unknown'}
 City: ${updatedLead.city || 'Unknown'}, ${updatedLead.country || 'Unknown'}
-Current Score: ${updatedLead.leadScore}/100
-Current Tier: ${updatedLead.leadTier}
 
-For each BANT dimension, provide:
-- score (0-100)
-- evidence (specific signals found)
-- gap (what's missing to reach a higher score)
-- upgradePotential: Specific actions that could upgrade this lead to super_hot tier
+For each BANT dimension return: score (0-100), evidence (specific signals found in the data), gap (what's missing).
 
-Return JSON with: budget, authority, need, timeline (each with score/evidence/gap), overallBANTScore, keyInsight, upgradePotential`,
-        { temperature: 0.3, maxTokens: 2000, model: MODEL_PRIMARY, thinkingBudget: 'standard' }
-      );
+Return JSON: budget, authority, need, timeline (each {score, evidence, gap}), overallBANTScore (0-100), keyInsight.`,
+            { temperature: 0.3, maxTokens: 2000, model: MODEL_PRIMARY, thinkingBudget: 'standard' },
+          );
 
-      if (bantResult) {
-        step2.status = 'completed';
-        step2.result = `BANT Score: ${bantResult.overallBANTScore}/100 — ${bantResult.keyInsight}`;
-        step2.data = { bant: bantResult };
-      } else {
-        step2.status = 'failed';
-        step2.result = 'BANT analysis unavailable';
-      }
-    } catch (err) {
-      console.warn('[live-enrich] BANT analysis failed:', err);
-      step2.status = 'failed';
-      step2.result = 'BANT analysis failed — continuing pipeline';
-    }
+          if (bant) {
+            // Persist BANT to dedicated columns (survives reload)
+            updatedLead = (await db.lead.update({
+              where: { id: leadId },
+              data: {
+                bantBudget: `${bant.budget.score}/100 — ${bant.budget.evidence}`.slice(0, 500),
+                bantAuthority: `${bant.authority.score}/100 — ${bant.authority.evidence}`.slice(0, 500),
+                bantNeed: `${bant.need.score}/100 — ${bant.need.evidence}`.slice(0, 500),
+                bantTimeline: `${bant.timeline.score}/100 — ${bant.timeline.evidence}`.slice(0, 500),
+                bantSummary: `${bant.overallBANTScore}/100 — ${bant.keyInsight}`.slice(0, 500),
+              },
+            })) as unknown as Record<string, unknown>;
 
-    // ─── PHASE 3: Deep Scoring ─────────────────────────────────
-    const step3: LiveEnrichStep = {
-      step: 'deep_scoring',
-      phase: 3,
-      label: '5-Dimension Deep Scoring',
-      status: 'running',
-      timestamp: new Date().toISOString(),
-    };
-    steps.push(step3);
+            step2.status = 'completed';
+            step2.result = `BANT ${bant.overallBANTScore}/100 — ${bant.keyInsight}`;
+            step2.fieldsUpdated = ['bantBudget', 'bantAuthority', 'bantNeed', 'bantTimeline', 'bantSummary'];
+            step2.data = { bant };
+          } else {
+            step2.status = 'failed';
+            step2.result = 'BANT analysis unavailable (AI did not return valid data)';
+          }
+        } catch (err) {
+          console.warn('[live-enrich] BANT analysis failed:', err);
+          step2.status = 'failed';
+          step2.result = 'BANT analysis failed — continuing pipeline';
+        }
+        trackStep(step2);
 
-    try {
-      const scoringResult = await callLLMForJSON<{
-        firmographicScore: number;
-        intentScore: number;
-        reachabilityScore: number;
-        strategicScore: number;
-        dataCompleteness: number;
-        scoreRationale: string;
-        upgradePath: string[];
-        superHotGap: string;
-      }>(
-        `You are a B2B lead scoring expert. Score this lead across 5 dimensions on a 0-100 scale. Be generous but accurate — if a lead has strong signals, score them high. The goal is to identify leads that can reach "super_hot" tier (88+). Return ONLY valid JSON.`,
-        `Score this lead aggressively based on ALL available signals:
-Company: ${updatedLead.companyName}
+        // ─── PHASE 3: Deep Scoring ──────────────────────────────────
+        const step3 = trackStep({
+          step: 'deep_scoring', phase: 3, label: '5-Dimension Deep Scoring', status: 'running',
+        });
+
+        try {
+          const scoring = await callLLMForJSON<{
+            firmographicScore: number;
+            intentScore: number;
+            reachabilityScore: number;
+            strategicScore: number;
+            scoreRationale: string;
+          }>(
+            `You are a B2B lead scoring expert. Score this lead across 4 dimensions on a 0-100 scale based STRICTLY on the data available. Do not inflate — a lead with weak signals scores low. Return ONLY valid JSON.`,
+            `Company: ${updatedLead.companyName}
 Industry: ${updatedLead.industry || 'Unknown'}
 City: ${updatedLead.city || 'Unknown'}, Country: ${updatedLead.country || 'Unknown'}
 Employees: ${updatedLead.employeeCount || 'Unknown'}
@@ -335,310 +320,255 @@ Phone: ${updatedLead.phoneMain || 'Unknown'}
 Email: ${updatedLead.generalEmail || 'Unknown'}
 LinkedIn: ${updatedLead.linkedinUrl || 'Unknown'}
 Tech Stack: ${updatedLead.techStack || 'Unknown'}
-Stage: ${updatedLead.stage}
+BANT summary: ${updatedLead.bantSummary || 'Not analyzed'}
 
-Return JSON with:
-- firmographicScore, intentScore, reachabilityScore, strategicScore, dataCompleteness (each 0-100)
-- scoreRationale: Brief explanation
-- upgradePath: Specific actions to boost each dimension
-- superHotGap: What's needed to reach super_hot (88+ overall)`,
-        { temperature: 0.2, maxTokens: 1500, model: MODEL_PRIMARY, thinkingBudget: 'standard' }
-      );
+Return JSON with: firmographicScore, intentScore, reachabilityScore, strategicScore (each 0-100), scoreRationale.`,
+            { temperature: 0.2, maxTokens: 1500, model: MODEL_PRIMARY, thinkingBudget: 'standard' },
+          );
 
-      if (scoringResult) {
-        const clamp = (n: number) => Math.max(0, Math.min(100, Math.round(n)));
+          if (scoring) {
+            const firmographicScore = clampScore(scoring.firmographicScore);
+            const intentScore = clampScore(scoring.intentScore);
+            const reachabilityScore = clampScore(scoring.reachabilityScore);
+            const strategicScore = clampScore(scoring.strategicScore);
+            // dataCompleteness is DETERMINISTIC — never LLM-guessed
+            const dataCompleteness = computeDataCompleteness(updatedLead);
 
-        const firmographicScore = clamp(scoringResult.firmographicScore ?? 0);
-        const intentScore = clamp(scoringResult.intentScore ?? 0);
-        const reachabilityScore = clamp(scoringResult.reachabilityScore ?? 0);
-        const strategicScore = clamp(scoringResult.strategicScore ?? 0);
-        const dataCompleteness = clamp(scoringResult.dataCompleteness ?? 0);
+            const leadScore = compositeScore({
+              firmographicScore, intentScore, reachabilityScore, strategicScore, dataCompleteness,
+            });
+            const leadTier = getTierForScore(leadScore);
+            const newStage = nextStage(String(updatedLead.stage || 'new'), leadScore);
 
-        const leadScore = Math.round(
-          firmographicScore * 0.25 +
-          intentScore * 0.22 +
-          reachabilityScore * 0.20 +
-          strategicScore * 0.20 +
-          dataCompleteness * 0.13
-        );
+            updatedLead = (await db.lead.update({
+              where: { id: leadId },
+              data: {
+                firmographicScore, intentScore, reachabilityScore, strategicScore,
+                dataCompleteness, leadScore, leadTier,
+                stage: newStage,
+                ...(newStage === 'qualified' && !updatedLead.qualifiedAt ? { qualifiedAt: new Date() } : {}),
+              },
+            })) as unknown as Record<string, unknown>;
 
-        const leadTier = getTierForScore(leadScore);
-
-        let newStage = updatedLead.stage as string;
-        if (newStage === 'new') newStage = 'enriched';
-        if (newStage === 'enriched' && leadScore >= 50) newStage = 'qualified';
-        if (newStage === 'qualified' && leadScore >= 70) newStage = 'engaged';
-
-        updatedLead = await db.lead.update({
-          where: { id: leadId },
-          data: {
-            firmographicScore,
-            intentScore,
-            reachabilityScore,
-            strategicScore,
-            dataCompleteness,
-            leadScore,
-            leadTier,
-            stage: newStage,
-            ...(updatedLead.enrichedAt ? {} : { enrichedAt: new Date() }),
-            ...(newStage === 'qualified' && !updatedLead.qualifiedAt ? { qualifiedAt: new Date() } : {}),
-          },
-        }) as Record<string, unknown>;
-
-        step3.status = 'completed';
-        step3.result = `Scored: ${leadScore}/100 (${leadTier}) — Firm:${firmographicScore} Intent:${intentScore} Reach:${reachabilityScore} Strat:${strategicScore} Data:${dataCompleteness}`;
-        step3.scoreImpact = { dimension: 'overall', before: scoreBefore, after: leadScore };
-        step3.data = {
-          scores: { firmographicScore, intentScore, reachabilityScore, strategicScore, dataCompleteness },
-          rationale: scoringResult.scoreRationale,
-          upgradePath: scoringResult.upgradePath,
-          superHotGap: scoringResult.superHotGap,
-        };
-      } else {
-        step3.status = 'failed';
-        step3.result = 'Deep scoring unavailable';
-      }
-    } catch (err) {
-      console.error('[live-enrich] Deep scoring failed:', err);
-      step3.status = 'failed';
-      step3.result = 'Deep scoring failed';
-    }
-
-    // ─── PHASE 4: Tier Upgrade Engine ──────────────────────────
-    const step4: LiveEnrichStep = {
-      step: 'tier_upgrade',
-      phase: 4,
-      label: 'Tier Upgrade Engine',
-      status: 'running',
-      timestamp: new Date().toISOString(),
-    };
-    steps.push(step4);
-
-    const currentScore = (updatedLead.leadScore as number) || 0;
-    const currentTier = (updatedLead.leadTier as string) || 'unqualified';
-
-    try {
-      if (currentTier !== 'super_hot' && currentScore < 88) {
-        const upgradeAnalysis = await callLLMForJSON<{
-          canUpgrade: boolean;
-          suggestedTier: string;
-          suggestedScore: number;
-          reasoning: string;
-          bonusSignals: string[];
-          actions: string[];
-          confidence: number;
-        }>(
-          `You are a B2B lead tier upgrade specialist. Analyze this lead and determine if strategic signals justify a tier upgrade. Be aggressive but fair — if there are strong signals, the lead deserves a higher tier. The goal is to get every lead to "super_hot" if possible. Return ONLY valid JSON.`,
-          `LEAD CURRENT STATE:
-Company: ${updatedLead.companyName}
-Industry: ${updatedLead.industry || 'Unknown'}
-Current Score: ${currentScore}/100
-Current Tier: ${currentTier}
-Target Tier: ${targetTier}
-
-Firmographic: ${updatedLead.firmographicScore}/100
-Intent: ${updatedLead.intentScore}/100
-Reachability: ${updatedLead.reachabilityScore}/100
-Strategic: ${updatedLead.strategicScore}/100
-Data Quality: ${updatedLead.dataCompleteness}/100
-
-Key Contact: ${updatedLead.keyContactName || 'Unknown'}${updatedLead.keyContactTitle ? ` (${updatedLead.keyContactTitle})` : ''}
-Key Contact Email: ${updatedLead.keyContactEmail || 'Unknown'}
-CEO: ${updatedLead.ceoName || 'Unknown'}
-Employees: ${updatedLead.employeeCount || 'Unknown'}
-Revenue: ${updatedLead.revenueEstimate || 'Unknown'}
-Website: ${updatedLead.website || 'Unknown'}
-Tech Stack: ${updatedLead.techStack || 'Unknown'}
-LinkedIn: ${updatedLead.linkedinUrl || 'Unknown'}
-
-Analyze:
-1. Can this lead be upgraded? Consider compound signals
-2. What tier should they be? (super_hot = 88+, hot = 70+, warm = 45+)
-3. What score adjustment is justified? (add 0-20 bonus points based on compound signals)
-4. What specific signals justify the upgrade?
-5. What actions are still needed to reach super_hot?
-
-Return JSON with: canUpgrade, suggestedTier, suggestedScore, reasoning, bonusSignals, actions, confidence (0-1)`,
-          { temperature: 0.3, maxTokens: 1500, model: MODEL_PRIMARY, thinkingBudget: 'standard' }
-        );
-
-        if (upgradeAnalysis && upgradeAnalysis.canUpgrade) {
-          const adjustedScore = Math.min(100, Math.round(upgradeAnalysis.suggestedScore));
-          const adjustedTier = getTierForScore(adjustedScore);
-
-          updatedLead = await db.lead.update({
-            where: { id: leadId },
-            data: {
-              leadScore: adjustedScore,
-              leadTier: adjustedTier,
-              notes: `${updatedLead.notes || ''}\n\n[Tier Upgrade — ${new Date().toLocaleDateString()}]\nUpgraded from ${currentTier} to ${adjustedTier} (${currentScore} → ${adjustedScore})\nReason: ${upgradeAnalysis.reasoning}\nSignals: ${upgradeAnalysis.bonusSignals.join(', ')}`,
-            },
-          }) as Record<string, unknown>;
-
-          step4.status = 'completed';
-          step4.result = `Tier upgraded: ${currentTier} → ${adjustedTier} (${currentScore} → ${adjustedScore})`;
-          step4.data = {
-            upgrade: {
-              previousTier: currentTier,
-              newTier: adjustedTier,
-              previousScore: currentScore,
-              newScore: adjustedScore,
-              reasoning: upgradeAnalysis.reasoning,
-              bonusSignals: upgradeAnalysis.bonusSignals,
-              actions: upgradeAnalysis.actions,
-              confidence: upgradeAnalysis.confidence,
-            },
-          };
-        } else {
-          step4.status = 'completed';
-          step4.result = `Tier remains ${currentTier} (${currentScore}/100) — insufficient signals for upgrade`;
-          step4.data = {
-            upgrade: {
-              previousTier: currentTier,
-              newTier: currentTier,
-              previousScore: currentScore,
-              newScore: currentScore,
-              reasoning: 'No upgrade justified at this time',
-              bonusSignals: [],
-              actions: upgradeAnalysis?.actions || ['Enrich more contact data', 'Identify decision makers', 'Research company growth signals'],
-              confidence: 0,
-            },
-          };
+            step3.status = 'completed';
+            step3.result = `Scored ${leadScore}/100 (${leadTier}) — Firm:${firmographicScore} Intent:${intentScore} Reach:${reachabilityScore} Strat:${strategicScore} Data:${dataCompleteness}`;
+            step3.scoreImpact = { dimension: 'overall', before: scoreBefore, after: leadScore };
+            step3.data = {
+              scores: { firmographicScore, intentScore, reachabilityScore, strategicScore, dataCompleteness },
+              rationale: scoring.scoreRationale,
+            };
+          } else {
+            step3.status = 'failed';
+            step3.result = 'Deep scoring unavailable (AI did not return valid data)';
+          }
+        } catch (err) {
+          console.error('[live-enrich] Deep scoring failed:', err);
+          step3.status = 'failed';
+          step3.result = 'Deep scoring failed';
         }
-      } else {
-        step4.status = 'completed';
-        step4.result = `Already at ${currentTier} tier (${currentScore}/100) — target achieved!`;
-        step4.data = {
-          upgrade: {
-            previousTier: currentTier,
-            newTier: currentTier,
-            previousScore: currentScore,
-            newScore: currentScore,
-            reasoning: 'Already at or above target tier',
-            bonusSignals: [],
-            actions: [],
-            confidence: 1,
-          },
-        };
-      }
-    } catch (err) {
-      console.error('[live-enrich] Tier upgrade failed:', err);
-      step4.status = 'failed';
-      step4.result = 'Tier upgrade analysis failed';
-    }
+        trackStep(step3);
 
-    // ─── PHASE 5: Action Synthesis ─────────────────────────────
-    const step5: LiveEnrichStep = {
-      step: 'action_synthesis',
-      phase: 5,
-      label: 'Action Synthesis & Outreach Strategy',
-      status: 'running',
-      timestamp: new Date().toISOString(),
-    };
-    steps.push(step5);
+        // ─── PHASE 4: Gap-Fill Tier Upgrade (honest) ────────────────
+        // No LLM score override. Instead: research the exact missing
+        // fields that lift reachability/data, then recompute scores.
+        // The score only moves when REAL new data lands.
+        const step4 = trackStep({
+          step: 'tier_upgrade', phase: 4, label: 'Tier Upgrade Engine', status: 'running',
+        });
 
-    try {
-      const actionResult = await callLLMForJSON<{
-        nextActions: Array<{ action: string; priority: string; impact: string; timeline: string }>;
-        outreachStrategy: { channel: string; angle: string; subject: string; keyPoints: string[] };
-        superHotRoadmap: string[];
-        estimatedDealSize: string;
-        conversionProbability: string;
-      }>(
-        `You are a B2B sales strategy expert. Based on the enriched lead data, provide a comprehensive action plan. The goal is to make this lead super_hot and drive conversion. Return ONLY valid JSON.`,
-        `ENRICHED LEAD:
+        const midScore = (updatedLead.leadScore as number) || 0;
+        const midTier = (updatedLead.leadTier as string) || 'unqualified';
+        let phase4Filled: string[] = [];
+
+        try {
+          if (midTier !== targetTier && midScore < 88) {
+            const gapResearch = await researchCompany(updatedLead);
+            const fill4 = await fillMissingFields(leadId, updatedLead, gapResearch.text, 'contacts');
+            updatedLead = fill4.updatedLead;
+            phase4Filled = fill4.fieldsFilled;
+
+            // Recompute deterministically from whatever actually landed
+            const dataCompleteness = computeDataCompleteness(updatedLead);
+            const leadScore = compositeScore({
+              firmographicScore: clampScore(updatedLead.firmographicScore),
+              intentScore: clampScore(updatedLead.intentScore),
+              reachabilityScore: clampScore(updatedLead.reachabilityScore),
+              strategicScore: clampScore(updatedLead.strategicScore),
+              dataCompleteness,
+            });
+            const leadTier = getTierForScore(leadScore);
+
+            if (leadScore !== midScore || leadTier !== midTier) {
+              const newStage = nextStage(String(updatedLead.stage || 'new'), leadScore);
+              updatedLead = (await db.lead.update({
+                where: { id: leadId },
+                data: {
+                  dataCompleteness, leadScore, leadTier,
+                  stage: newStage,
+                  ...(newStage === 'qualified' && !updatedLead.qualifiedAt ? { qualifiedAt: new Date() } : {}),
+                },
+              })) as unknown as Record<string, unknown>;
+            }
+
+            const remaining = (CONTACT_FIELDS as readonly string[]).filter(f => !updatedLead[f]);
+
+            step4.status = 'completed';
+            step4.result = phase4Filled.length > 0
+              ? `Targeted research filled ${phase4Filled.length} contact field(s) — score ${midScore} → ${leadScore} (${midTier} → ${leadTier})`
+              : `No additional verifiable data found — score stays ${leadScore} (${leadTier})`;
+            step4.fieldsUpdated = phase4Filled;
+            step4.scoreImpact = { dimension: 'overall', before: midScore, after: leadScore };
+            step4.data = {
+              upgrade: {
+                previousTier: midTier,
+                newTier: leadTier,
+                previousScore: midScore,
+                newScore: leadScore,
+                reasoning: phase4Filled.length > 0
+                  ? `Real data gained: ${phase4Filled.join(', ')}`
+                  : 'No new verifiable data — no score change without evidence',
+                bonusSignals: phase4Filled,
+                remainingGaps: remaining,
+              },
+            };
+          } else {
+            step4.status = 'completed';
+            step4.result = `Already at ${midTier} tier (${midScore}/100) — target achieved`;
+            step4.data = {
+              upgrade: {
+                previousTier: midTier,
+                newTier: midTier,
+                previousScore: midScore,
+                newScore: midScore,
+                reasoning: 'Already at or above target tier',
+                bonusSignals: [],
+                remainingGaps: [],
+              },
+            };
+          }
+        } catch (err) {
+          console.error('[live-enrich] Tier upgrade phase failed:', err);
+          step4.status = 'failed';
+          step4.result = 'Tier upgrade analysis failed';
+        }
+        trackStep(step4);
+
+        // ─── PHASE 5: Action Synthesis ──────────────────────────────
+        const step5 = trackStep({
+          step: 'action_synthesis', phase: 5, label: 'Action Synthesis & Outreach Strategy', status: 'running',
+        });
+
+        try {
+          const actionResult = await callLLMForJSON<{
+            nextActions: Array<{ action: string; priority: string; impact: string; timeline: string }>;
+            outreachStrategy: { channel: string; angle: string; subject: string; keyPoints: string[] };
+            superHotRoadmap: string[];
+            estimatedDealSize: string;
+            conversionProbability: string;
+          }>(
+            `You are a B2B sales strategy expert. Based on the enriched lead data, provide a concrete action plan. Return ONLY valid JSON.`,
+            `ENRICHED LEAD:
 Company: ${updatedLead.companyName}
 Industry: ${updatedLead.industry || 'Unknown'}
-Current Score: ${updatedLead.leadScore}/100
-Current Tier: ${updatedLead.leadTier}
+Current Score: ${updatedLead.leadScore}/100 (${updatedLead.leadTier})
 Employees: ${updatedLead.employeeCount || 'Unknown'}
 Revenue: ${updatedLead.revenueEstimate || 'Unknown'}
 Key Contact: ${updatedLead.keyContactName || 'Unknown'}${updatedLead.keyContactTitle ? ` (${updatedLead.keyContactTitle})` : ''}
 Key Contact Email: ${updatedLead.keyContactEmail || 'Unknown'}
 CEO: ${updatedLead.ceoName || 'Unknown'}
-Website: ${updatedLead.website || 'Unknown'}
-Tech Stack: ${updatedLead.techStack || 'Unknown'}
-LinkedIn: ${updatedLead.linkedinUrl || 'Unknown'}
-
-Firmographic: ${updatedLead.firmographicScore}/100
-Intent: ${updatedLead.intentScore}/100
-Reachability: ${updatedLead.reachabilityScore}/100
-Strategic: ${updatedLead.strategicScore}/100
+Phone: ${updatedLead.phoneMain || 'Unknown'}
+BANT: ${updatedLead.bantSummary || 'Not analyzed'}
 
 Provide:
-1. nextActions: 3-5 specific next actions (with priority, impact, timeline)
-2. outreachStrategy: Recommended outreach approach (channel, angle, subject, keyPoints)
-3. superHotRoadmap: Steps to reach super_hot if not already there
-4. estimatedDealSize: Estimated deal size range
-5. conversionProbability: Estimated conversion probability percentage`,
-        { temperature: 0.4, maxTokens: 2000, model: MODEL_PRIMARY, thinkingBudget: 'standard' }
-      );
+1. nextActions: 3-5 specific actions (priority, impact, timeline)
+2. outreachStrategy: {channel, angle, subject, keyPoints}
+3. superHotRoadmap: concrete steps to reach super_hot (88+)
+4. estimatedDealSize: realistic deal size range
+5. conversionProbability: realistic percentage with rationale`,
+            { temperature: 0.4, maxTokens: 2000, model: MODEL_PRIMARY, thinkingBudget: 'standard' },
+          );
 
-      if (actionResult) {
-        const synthesisNote = `\n\n[Action Synthesis — ${new Date().toLocaleDateString()}]\nNext Actions: ${actionResult.nextActions.map(a => a.action).join('; ')}\nOutreach: ${actionResult.outreachStrategy.channel} — ${actionResult.outreachStrategy.angle}\nDeal Size: ${actionResult.estimatedDealSize}\nConversion: ${actionResult.conversionProbability}`;
+          if (actionResult) {
+            const synthesisNote = `\n\n[Action Synthesis — ${new Date().toLocaleDateString()}]\nNext Actions: ${actionResult.nextActions.map(a => a.action).join('; ')}\nOutreach: ${actionResult.outreachStrategy.channel} — ${actionResult.outreachStrategy.angle}\nDeal Size: ${actionResult.estimatedDealSize}\nConversion: ${actionResult.conversionProbability}`;
 
-        updatedLead = await db.lead.update({
-          where: { id: leadId },
-          data: {
-            notes: `${updatedLead.notes || ''}${synthesisNote}`,
-          },
-        }) as Record<string, unknown>;
+            updatedLead = (await db.lead.update({
+              where: { id: leadId },
+              data: { notes: `${updatedLead.notes || ''}${synthesisNote}` },
+            })) as unknown as Record<string, unknown>;
 
-        step5.status = 'completed';
-        step5.result = `Synthesized ${actionResult.nextActions.length} actions — ${actionResult.outreachStrategy.channel} outreach recommended`;
-        step5.data = { actions: actionResult };
-      } else {
-        step5.status = 'failed';
-        step5.result = 'Action synthesis unavailable';
+            step5.status = 'completed';
+            step5.result = `Synthesized ${actionResult.nextActions.length} actions — ${actionResult.outreachStrategy.channel} outreach recommended`;
+            step5.data = { actions: actionResult };
+          } else {
+            step5.status = 'failed';
+            step5.result = 'Action synthesis unavailable (AI did not return valid data)';
+          }
+        } catch (err) {
+          console.error('[live-enrich] Action synthesis failed:', err);
+          step5.status = 'failed';
+          step5.result = 'Action synthesis failed';
+        }
+        trackStep(step5);
+
+        // ─── Final result ───────────────────────────────────────────
+        const finalLead = await db.lead.findUnique({ where: { id: leadId } });
+        const final = (finalLead ?? {}) as Record<string, unknown>;
+        const dataCompletenessAfter = (final.dataCompleteness as number) || 0;
+        const scoreAfter = (final.leadScore as number) || 0;
+        const tierAfter = (final.leadTier as string) || 'unqualified';
+
+        const pipelineHealth = {
+          dataCompletenessBefore,
+          dataCompletenessAfter,
+          fieldsEnriched: (step1.fieldsUpdated?.length || 0) + phase4Filled.length,
+          scoreImprovement: scoreAfter - scoreBefore,
+          tierUpgradeAchieved: tierIndex(tierAfter) > tierIndex(tierBefore),
+          pipelineEfficiency: Math.round(
+            (steps.filter(s => s.status === 'completed').length / steps.length) * 100,
+          ),
+        };
+
+        const upgradeData = (step4.data?.upgrade || {}) as Record<string, unknown>;
+
+        const tierUpgrade: TierUpgradeResult = {
+          previousTier: tierBefore,
+          newTier: tierAfter,
+          previousScore: scoreBefore,
+          newScore: scoreAfter,
+          upgradeReason: String(upgradeData.reasoning || 'Pipeline enrichment applied'),
+          upgradePath: getUpgradePath(tierBefore, tierAfter),
+          confidence: pipelineHealth.fieldsEnriched > 0 ? 0.9 : 0.5,
+          remainingGaps: (upgradeData.remainingGaps as string[]) ||
+            (CONTACT_FIELDS as readonly string[]).filter(f => !final[f]),
+          recommendedActions: ((step5.data?.actions as { nextActions?: Array<{ action: string }> })?.nextActions || [])
+            .map(a => a.action),
+        };
+
+        send('done', {
+          leadId,
+          steps,
+          tierUpgrade,
+          finalLead: JSON.parse(JSON.stringify(finalLead)),
+          pipelineHealth,
+        });
+        controller.close();
+      } catch (error) {
+        console.error('[live-enrich] Fatal error:', error);
+        send('error', {
+          error: error instanceof Error ? error.message : 'Live enrichment failed',
+          steps,
+        });
+        controller.close();
       }
-    } catch (err) {
-      console.error('[live-enrich] Action synthesis failed:', err);
-      step5.status = 'failed';
-      step5.result = 'Action synthesis failed';
-    }
+    },
+  });
 
-    // ─── Compute Pipeline Health ────────────────────────────────
-    const finalLead = await db.lead.findUnique({ where: { id: leadId } });
-    const dataCompletenessAfter = finalLead?.dataCompleteness || 0;
-    const scoreAfter = finalLead?.leadScore || 0;
-    const tierAfter = finalLead?.leadTier || 'unqualified';
-
-    const pipelineHealth = {
-      dataCompletenessBefore,
-      dataCompletenessAfter,
-      fieldsEnriched: fieldsFilled.length,
-      scoreImprovement: scoreAfter - scoreBefore,
-      tierUpgradeAchieved: TIER_ORDER.indexOf(tierAfter) > TIER_ORDER.indexOf(tierBefore),
-      pipelineEfficiency: Math.round(
-        (steps.filter(s => s.status === 'completed').length / steps.length) * 100
-      ),
-    };
-
-    const tierUpgrade: TierUpgradeResult = {
-      previousTier: tierBefore,
-      newTier: tierAfter,
-      previousScore: scoreBefore,
-      newScore: scoreAfter,
-      upgradeReason: (step4.data?.upgrade as { reasoning?: string })?.reasoning || 'Pipeline enrichment applied',
-      upgradePath: getUpgradePath(tierBefore, tierAfter),
-      confidence: (step4.data?.upgrade as { confidence?: number })?.confidence || 0,
-      remainingGaps: (step4.data?.upgrade as { actions?: string[] })?.actions || [],
-      recommendedActions: (step5.data?.actions as { nextActions?: Array<{ action: string }> })?.nextActions?.map(a => a.action) || [],
-    };
-
-    return NextResponse.json({
-      leadId,
-      steps,
-      tierUpgrade,
-      finalLead: JSON.parse(JSON.stringify(finalLead)),
-      pipelineHealth,
-    } as LiveEnrichResult);
-
-  } catch (error) {
-    console.error('[live-enrich] Fatal error:', error);
-    return NextResponse.json(
-      { error: error instanceof Error ? error.message : 'Live enrichment failed', steps },
-      { status: 500 }
-    );
-  }
+  return new Response(stream, {
+    headers: {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-cache, no-transform',
+      Connection: 'keep-alive',
+      'X-Accel-Buffering': 'no',
+    },
+  });
 }

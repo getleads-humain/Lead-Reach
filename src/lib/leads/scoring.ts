@@ -34,7 +34,7 @@ export function tierIndex(tier: string): number {
  *  - core identity & reachability weigh the most (they are what sales
  *    actually needs to act on a lead).
  */
-const COMPLETENESS_GROUPS: Array<{ fields: string[]; weight: number }> = [
+const COMPLETENESS_GROUPS: Array<{ label: string; fields: string[]; weight: number }> = [
   {
     label: 'identity',
     weight: 0.20,

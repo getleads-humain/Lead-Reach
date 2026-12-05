@@ -124,6 +124,11 @@ interface Lead {
   hqAddress: string | null;
   stateProvince: string | null;
   postalCode: string | null;
+  bantBudget: string | null;
+  bantAuthority: string | null;
+  bantNeed: string | null;
+  bantTimeline: string | null;
+  bantSummary: string | null;
   notes: string | null;
   campaignId: string;
   campaign: { name: string };
@@ -359,6 +364,13 @@ export function LeadsView() {
   const [tierFilter, setTierFilter] = useState<string>('all');
   const [stageFilter, setStageFilter] = useState<string>('all');
   const [campaignFilter, setCampaignFilter] = useState<string>(selectedCampaignId || 'all');
+  // Sync store-driven campaign selection WITHOUT an effect (avoids
+  // cascading-render setState-in-effect; React-endorsed render-time adjust)
+  const [prevCampaignId, setPrevCampaignId] = useState(selectedCampaignId);
+  if (prevCampaignId !== selectedCampaignId) {
+    setPrevCampaignId(selectedCampaignId);
+    if (selectedCampaignId) setCampaignFilter(selectedCampaignId);
+  }
   const [selectedLead, setSelectedLead] = useState<Lead | null>(null);
   const [sortField, setSortField] = useState<SortField>('leadScore');
   const [sortDir, setSortDir] = useState<SortDir>('desc');
@@ -382,6 +394,9 @@ export function LeadsView() {
     nextBestChannel: string;
     outreachAngle: string;
   } | null>(null);
+  const [aiScoringError, setAiScoringError] = useState<string | null>(null);
+  // Agent action runner state (real enrichment actions from the Agent tab)
+  const [agentActionRunning, setAgentActionRunning] = useState<string | null>(null);
 
 
   // Action pipeline state
@@ -455,28 +470,15 @@ export function LeadsView() {
   const [enrichmentResults, setEnrichmentResults] = useState<Record<string, unknown>>({});
 
   // Use AI chat hook for agent conversation
-  const { sendMessage: agentSendMessage, isLoading: agentChatLoading, messages: agentRawMessages } = useAIChat({
-    systemPrompt: `You are LeadReach AI Agent — an expert B2B sales intelligence assistant embedded in the lead detail panel. You have direct access to the selected lead's data and can perform real-time enrichment, scoring, and analysis.
+  const { sendMessage: agentSendMessage, isLoading: agentChatLoading, clearMessages: agentClearMessages } = useAIChat({
+    systemPrompt: `You are LeadReach AI Agent — an expert B2B sales intelligence assistant embedded in the lead detail panel. You advise on the selected lead using the lead context provided with each message.
 
-Your capabilities:
-- BANT Enrichment (Budget, Authority, Need, Timeline)
-- Web Data Enrichment (search & fill missing fields)
-- AI Deep Scoring (5-dimension analysis)
-- Next Action Recommendation
-- Conversion Probability Prediction
-- Deal Size Prediction
-- Behavioral Profiling
-- Intelligence Alert Generation
-- Deep Company Research
+You can help with: BANT qualification reasoning, outreach strategy, interpreting scores, competitive analysis, and next-step recommendations.
 
-When the user asks you to perform an action, explain what you'll do, then provide actionable insights. Be concise but thorough. Format responses with clear sections and bullet points.`,
+Real enrichment actions (web data enrichment, contact discovery, AI scoring, conversion prediction, company research, outreach drafting) are executed via the quick action buttons below the chat — they run the actual enrichment pipelines and write results to the lead. When the user asks you to RUN an action, tell them to use the corresponding quick action button (e.g. "Enrich this lead", "Score with AI").
+
+Be concise but thorough. Format responses with clear sections and bullet points.`,
   });
-
-  useEffect(() => {
-    if (selectedCampaignId) {
-      setCampaignFilter(selectedCampaignId);
-    }
-  }, [selectedCampaignId]);
 
   useEffect(() => {
     safeFetchJSON<CampaignOption[]>('/api/campaigns')
@@ -505,8 +507,17 @@ When the user asks you to perform an action, explain what you'll do, then provid
     }
   }, [page, tierFilter, stageFilter, campaignFilter, search]);
 
+  // Load leads — immediate on first mount, debounced (300ms) afterwards so
+  // typing in the search box doesn't fire a request per keystroke.
+  const firstLoadRef = useRef(true);
   useEffect(() => {
-    loadLeads();
+    if (firstLoadRef.current) {
+      firstLoadRef.current = false;
+      loadLeads();
+      return;
+    }
+    const t = setTimeout(() => { loadLeads(); }, 300);
+    return () => clearTimeout(t);
   }, [loadLeads]);
 
   const handleSort = (field: SortField) => {
@@ -553,6 +564,27 @@ When the user asks you to perform an action, explain what you'll do, then provid
       console.error('Error updating lead:', error);
     }
   };
+
+  // ============================================================
+  // Lead refresh — keep the open panel + table in sync after ANY
+  // enrichment writes (previously the panel showed stale data)
+  // ============================================================
+
+  /** Merge an updated lead (returned by an API) into table + open panel. */
+  const applyLeadUpdate = useCallback((updated: Partial<Lead> & { id: string }) => {
+    setLeads((prev) => prev.map((l) => (l.id === updated.id ? { ...l, ...updated } : l)));
+    setSelectedLead((prev) => (prev && prev.id === updated.id ? { ...prev, ...updated } : prev));
+  }, []);
+
+  /** Re-fetch a single lead from the server and merge it in. */
+  const refreshSelectedLead = useCallback(async (leadId: string) => {
+    try {
+      const data = await safeFetchJSON<{ lead: Lead }>(`/api/leads/${leadId}`);
+      if (data?.lead) applyLeadUpdate(data.lead);
+    } catch {
+      // best-effort refresh
+    }
+  }, [applyLeadUpdate]);
 
   // ============================================================
   // AI Suggestion Generation (with structured output)
@@ -817,7 +849,11 @@ Format each action exactly like this:
 
       switch (task.type) {
         case 'bant': {
-          const res = await safeFetchJSON<{ action: string; result: string; modelUsed: string }>(
+          const res = await safeFetchJSON<{ action: string; result: {
+            inferredIndustry: string; inferredCompanySize: string; inferredBudget: string;
+            inferredTimeline: string; inferredAuthority: string; inferredNeed: string;
+            suggestedApproach: string; talkingPoints: string[];
+          }; modelUsed: string; persisted: boolean }>(
             '/api/leads/ai-enrich',
             {
               method: 'POST',
@@ -835,10 +871,12 @@ Format each action exactly like this:
             }
           );
           result = res;
+          // BANT is persisted server-side — refresh the panel so Overview shows it
+          if (res.persisted) await refreshSelectedLead(selectedLead.id);
           break;
         }
         case 'web_enrich': {
-          const res = await safeFetchJSON<{ lead: unknown; fieldsEnriched: number; dataPointsFound: number }>(
+          const res = await safeFetchJSON<{ lead: Lead; fieldsEnriched: string[]; dataPointsFound: number }>(
             '/api/leads/enrich',
             {
               method: 'POST',
@@ -847,8 +885,9 @@ Format each action exactly like this:
             }
           );
           result = res;
-          // Reload leads to reflect enriched data
+          // Merge the updated lead into table + open panel immediately
           if (res.lead) {
+            applyLeadUpdate(res.lead);
             loadLeads();
           }
           break;
@@ -866,6 +905,7 @@ Format each action exactly like this:
               nextBestChannel: string;
               outreachAngle: string;
             };
+            lead?: Lead;
           }>(`/api/leads/${selectedLead.id}/ai-score`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
@@ -874,7 +914,10 @@ Format each action exactly like this:
           result = res.scoring;
           if (res.scoring) {
             setAiScoring(res.scoring);
+            setAiScoringError(null);
           }
+          // Scores were persisted — refresh the panel
+          if (res.lead) applyLeadUpdate(res.lead);
           break;
         }
         case 'next_action': {
@@ -998,11 +1041,13 @@ Format each action exactly like this:
       ));
       setEnrichmentResults(prev => ({ ...prev, [taskId]: result }));
     } catch (err) {
+      const message = err instanceof Error ? err.message : 'Task failed';
+      if (taskId === 'ai_score') setAiScoringError(message);
       setEnrichmentTasks(prev => prev.map(t =>
-        t.id === taskId ? { ...t, status: 'failed' as const, error: err instanceof Error ? err.message : 'Task failed' } : t
+        t.id === taskId ? { ...t, status: 'failed' as const, error: message } : t
       ));
     }
-  }, [selectedLead, enrichmentTasks, loadLeads]);
+  }, [selectedLead, enrichmentTasks, loadLeads, applyLeadUpdate, refreshSelectedLead]);
 
   // ============================================================
   // Run all enrichment tasks
@@ -1017,7 +1062,8 @@ Format each action exactly like this:
   }, [enrichmentTasks, runEnrichmentTask, selectedLead]);
 
   // ============================================================
-  // Live Enrich — 5-Phase Pipeline with Tier Upgrade Targeting
+  // Live Enrich — REAL SSE streaming: each phase updates the UI
+  // as it executes server-side (previously simulated client-side)
   // ============================================================
 
   const runLiveEnrich = useCallback(async () => {
@@ -1026,75 +1072,89 @@ Format each action exactly like this:
     setLiveEnrichRunning(true);
     setLiveEnrichSteps([]);
     setLiveEnrichResult(null);
+    setPipelineHealthData(null);
 
-    // Define the 5 phases for progressive UI updates
-    const phases = [
-      { step: 'data_gathering', phase: 1, label: 'Data Gathering', status: 'running' as const },
-      { step: 'bant_analysis', phase: 2, label: 'BANT Analysis', status: 'pending' as const },
-      { step: 'deep_scoring', phase: 3, label: 'Deep Scoring', status: 'pending' as const },
-      { step: 'tier_upgrade', phase: 4, label: 'Tier Upgrade Engine', status: 'pending' as const },
-      { step: 'action_synthesis', phase: 5, label: 'Action Synthesis', status: 'pending' as const },
-    ];
-
-    setLiveEnrichSteps(phases);
+    // Progressive step application from SSE events
+    const applyStep = (step: {
+      step: string; phase: number; label: string; status: string;
+      result?: string; fieldsUpdated?: string[];
+      scoreImpact?: { dimension: string; before: number; after: number };
+      data?: Record<string, unknown>;
+    }) => {
+      setLiveEnrichSteps(prev => {
+        const idx = prev.findIndex(s => s.step === step.step);
+        if (idx === -1) return [...prev, step];
+        const next = [...prev];
+        next[idx] = { ...next[idx], ...step };
+        return next;
+      });
+    };
 
     try {
-      // Call the Live Enrich API endpoint
-      const res = await safeFetchJSON<{
-        leadId: string;
-        steps: Array<{
-          step: string; phase: number; label: string; status: string;
-          result?: string; fieldsUpdated?: string[]; scoreImpact?: { dimension: string; before: number; after: number };
-          data?: Record<string, unknown>;
-        }>;
-        tierUpgrade: {
-          previousTier: string; newTier: string; previousScore: number; newScore: number;
-          upgradeReason: string; upgradePath: string[]; confidence: number;
-          remainingGaps: string[]; recommendedActions: string[];
-        };
-        finalLead: Record<string, unknown>;
-        pipelineHealth: {
-          dataCompletenessBefore: number; dataCompletenessAfter: number;
-          fieldsEnriched: number; scoreImprovement: number;
-          tierUpgradeAchieved: boolean; pipelineEfficiency: number;
-        };
-      }>(`/api/leads/${selectedLead.id}/live-enrich`, {
+      const res = await fetch(`/api/leads/${selectedLead.id}/live-enrich`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          targetTier: 'super_hot',
-          phases: [1, 2, 3, 4, 5],
-        }),
+        body: JSON.stringify({ targetTier: 'super_hot' }),
       });
-
-      // Update steps from the API response
-      if (res.steps && res.steps.length > 0) {
-        setLiveEnrichSteps(res.steps);
+      if (!res.ok || !res.body) {
+        const errBody = await res.json().catch(() => null);
+        throw new Error((errBody as { error?: string } | null)?.error || `Live enrich request failed (${res.status})`);
       }
 
-      // Store the result (tier upgrade + pipeline health)
-      setLiveEnrichResult({
-        tierUpgrade: res.tierUpgrade,
-        pipelineHealth: res.pipelineHealth,
-      });
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
 
-      // Store pipeline health data for visualization
-      setPipelineHealthData(res.pipelineHealth as Record<string, unknown>);
+      // eslint-disable-next-line no-constant-condition
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
 
-      // Reload leads to reflect enriched data
-      loadLeads();
+        // Parse complete SSE frames (separated by blank line)
+        const frames = buffer.split('\n\n');
+        buffer = frames.pop() || '';
 
+        for (const frame of frames) {
+          const lines = frame.split('\n');
+          const eventLine = lines.find(l => l.startsWith('event: '));
+          const dataLine = lines.find(l => l.startsWith('data: '));
+          if (!eventLine || !dataLine) continue;
+          const event = eventLine.slice(7).trim();
+          let payload: Record<string, unknown>;
+          try {
+            payload = JSON.parse(dataLine.slice(6));
+          } catch {
+            continue;
+          }
+
+          if (event === 'step') {
+            applyStep(payload as Parameters<typeof applyStep>[0]);
+          } else if (event === 'done') {
+            if (Array.isArray(payload.steps)) setLiveEnrichSteps(payload.steps as typeof liveEnrichSteps);
+            setLiveEnrichResult({
+              tierUpgrade: payload.tierUpgrade as NonNullable<typeof liveEnrichResult>['tierUpgrade'],
+              pipelineHealth: payload.pipelineHealth as NonNullable<typeof liveEnrichResult>['pipelineHealth'],
+            });
+            if (payload.pipelineHealth) setPipelineHealthData(payload.pipelineHealth as Record<string, unknown>);
+            if (payload.finalLead) applyLeadUpdate(payload.finalLead as Partial<Lead> & { id: string });
+            loadLeads();
+          } else if (event === 'error') {
+            throw new Error(String(payload.error || 'Live enrichment failed'));
+          }
+        }
+      }
     } catch (err) {
-      // Mark all pending/running steps as failed
+      const message = err instanceof Error ? err.message : 'Pipeline failed';
       setLiveEnrichSteps(prev => prev.map(s =>
         s.status === 'running' || s.status === 'pending'
-          ? { ...s, status: 'failed' as const, result: err instanceof Error ? err.message : 'Pipeline failed' }
+          ? { ...s, status: 'failed' as const, result: message }
           : s
       ));
     } finally {
       setLiveEnrichRunning(false);
     }
-  }, [selectedLead, loadLeads]);
+  }, [selectedLead, loadLeads, applyLeadUpdate]);
 
   // ============================================================
   // Agent: Send message
@@ -1120,33 +1180,238 @@ Format each action exactly like this:
 ${agentInput.trim()}`;
 
     try {
-      await agentSendMessage(contextMessage);
+      const reply = await agentSendMessage(contextMessage);
+      if (reply) {
+        setAgentMessages(prev => [...prev, {
+          id: `agent-${Date.now()}`,
+          role: 'assistant',
+          content: reply,
+          timestamp: Date.now(),
+        }]);
+      } else {
+        setAgentMessages(prev => [...prev, {
+          id: `agent-err-${Date.now()}`,
+          role: 'assistant',
+          content: 'Sorry — the AI service is unavailable right now. Please try again in a moment.',
+          timestamp: Date.now(),
+        }]);
+      }
     } catch {
-      // Fallback if chat API fails
+      setAgentMessages(prev => [...prev, {
+        id: `agent-err-${Date.now()}`,
+        role: 'assistant',
+        content: 'Sorry — the chat request failed. Please try again.',
+        timestamp: Date.now(),
+      }]);
     }
 
     setAgentIsTyping(false);
   }, [agentInput, selectedLead, agentSendMessage]);
 
-  // Sync agent raw messages from hook to our display messages
-  useEffect(() => {
-    if (agentRawMessages.length > 0) {
-      const lastMsg = agentRawMessages[agentRawMessages.length - 1];
-      if (lastMsg.role === 'assistant' && lastMsg.content) {
-        setAgentMessages(prev => {
-          // Avoid duplicate
-          const last = prev[prev.length - 1];
-          if (last && last.role === 'assistant' && last.content === lastMsg.content) return prev;
-          return [...prev, {
-            id: `agent-${Date.now()}`,
-            role: 'assistant',
-            content: lastMsg.content,
-            timestamp: Date.now(),
-          }];
-        });
-      }
+  // ============================================================
+  // Agent: Quick actions — REAL enrichment pipelines, not prompts.
+  // Each action calls the actual API, writes to the lead, and
+  // reports genuine results back into the chat.
+  // ============================================================
+
+  const runAgentAction = useCallback(async (actionId: string, label: string) => {
+    if (!selectedLead || agentActionRunning) return;
+
+    setAgentMessages(prev => [...prev, {
+      id: `user-action-${Date.now()}`,
+      role: 'user',
+      content: label,
+      timestamp: Date.now(),
+    }]);
+    setAgentActionRunning(actionId);
+    setAgentIsTyping(true);
+
+    // Mark the matching Enrich-tab task as running so both views stay in sync
+    const taskMap: Record<string, string> = {
+      enrich: 'web_enrich', contacts: 'web_enrich', score: 'ai_score',
+      conversion: 'predict_conversion', research: 'research_company', outreach: 'research_company',
+    };
+    const taskId = taskMap[actionId];
+    if (taskId) {
+      setEnrichmentTasks(prev => prev.map(t => t.id === taskId ? { ...t, status: 'running' as const, error: undefined } : t));
     }
-  }, [agentRawMessages]);
+
+    let summary = '';
+    let failed = false;
+
+    try {
+      switch (actionId) {
+        case 'enrich': {
+          const res = await safeFetchJSON<{ lead: Lead; fieldsEnriched: string[] }>(
+            '/api/leads/enrich',
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ leadId: selectedLead.id }),
+            }
+          );
+          if (res.lead) { applyLeadUpdate(res.lead); loadLeads(); }
+          summary = res.fieldsEnriched && res.fieldsEnriched.length > 0
+            ? `Done — I enriched ${res.fieldsEnriched.length} field(s) with real web data:\n${res.fieldsEnriched.map(f => `• ${f}`).join('\n')}\n\nData completeness is now ${res.lead?.dataCompleteness ?? selectedLead.dataCompleteness}%. Check the Overview tab to see the new values.`
+            : 'Done — all trackable fields were already filled. This lead is fully enriched (check the Overview tab).';
+          break;
+        }
+        case 'contacts': {
+          const res = await safeFetchJSON<{ lead: Lead; fieldsEnriched: string[] }>(
+            '/api/leads/enrich',
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ leadId: selectedLead.id, focus: 'contacts' }),
+            }
+          );
+          if (res.lead) { applyLeadUpdate(res.lead); loadLeads(); }
+          const contactFields = (res.fieldsEnriched || []).filter(f =>
+            ['ceoName', 'ceoEmail', 'keyContactName', 'keyContactTitle', 'keyContactEmail', 'phoneMain', 'generalEmail', 'linkedinUrl'].includes(f));
+          summary = contactFields.length > 0
+            ? `Done — decision-maker research filled ${contactFields.length} contact field(s):\n${contactFields.map(f => `• ${f}`).join('\n')}\n\n${res.lead?.keyContactName ? `Key contact: ${res.lead.keyContactName}${res.lead.keyContactTitle ? ` (${res.lead.keyContactTitle})` : ''}` : 'Contact details are in the Overview tab.'}`
+            : 'No new verifiable contact data found — the lead already has all contact fields filled, or nothing new could be confirmed. Try "Enrich this lead" for a broader research pass.';
+          break;
+        }
+        case 'score': {
+          const res = await safeFetchJSON<{
+            scoring: {
+              overallScore: number; tier: string; confidence: number;
+              dimensions: Record<string, { score: number; rationale: string }>;
+              signals?: { positive: string[]; negative: string[]; missing: string[] };
+              recommendedActions?: string[]; riskFactors?: string[];
+              outreachAngle?: string; nextBestChannel?: string;
+            };
+            lead?: Lead;
+          }>(`/api/leads/${selectedLead.id}/ai-score`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ applyUpdate: true }),
+          });
+          if (res.scoring) {
+            setAiScoring({
+              overallScore: res.scoring.overallScore,
+              tier: res.scoring.tier,
+              confidence: res.scoring.confidence,
+              dimensions: res.scoring.dimensions,
+              signals: res.scoring.signals ?? { positive: [], negative: [], missing: [] },
+              recommendedActions: res.scoring.recommendedActions ?? [],
+              riskFactors: res.scoring.riskFactors ?? [],
+              nextBestChannel: res.scoring.nextBestChannel ?? 'email',
+              outreachAngle: res.scoring.outreachAngle ?? '',
+            });
+            setAiScoringError(null);
+          }
+          if (res.lead) applyLeadUpdate(res.lead);
+          const dims = res.scoring?.dimensions || {};
+          const dimLines = Object.entries(dims).map(([k, v]) => `• ${k.replace(/Score$/, '')}: ${v.score}/100 — ${v.rationale || ''}`);
+          summary = `Scored: ${res.scoring?.overallScore}/100 (tier: ${res.scoring?.tier}, confidence ${Math.round((res.scoring?.confidence || 0) * 100)}%)\n${dimLines.join('\n')}\n${res.scoring?.outreachAngle ? `Outreach angle: ${res.scoring.outreachAngle}` : ''}`;
+          break;
+        }
+        case 'conversion': {
+          const res = await safeFetchJSON<{
+            prediction?: {
+              conversionProbability?: number; estimatedDealSize?: number | string;
+              estimatedCloseDate?: string; confidenceLevel?: number;
+              keyFactors?: Array<{ factor?: string; impact?: string; description?: string }>;
+              riskFactors?: Array<{ factor?: string; description?: string }>;
+            };
+          }>('/api/lead-intelligence', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ action: 'predict_conversion', leadId: selectedLead.id }),
+          });
+          const p = res.prediction || {};
+          const prob = typeof p.conversionProbability === 'number' ? `${Math.round(p.conversionProbability * 100)}%` : (p.conversionProbability ?? 'N/A');
+          const factors = (p.keyFactors || []).slice(0, 5).map(f => `• ${f.factor || ''}${f.impact ? ` (${f.impact})` : ''}: ${f.description || ''}`).filter(s => s.trim() !== '•');
+          const risks = (p.riskFactors || []).slice(0, 3).map(f => `• ${f.factor || f.description || ''}`).filter(s => s.trim() !== '•');
+          summary = `Conversion prediction: ${prob}${typeof p.confidenceLevel === 'number' ? ` | Confidence: ${Math.round(p.confidenceLevel * 100)}%` : ''}${p.estimatedDealSize ? ` | Est. deal size: $${p.estimatedDealSize}` : ''}${p.estimatedCloseDate ? ` | Est. close: ${p.estimatedCloseDate}` : ''}\n${factors.length > 0 ? `Key factors:\n${factors.join('\n')}` : ''}${risks.length > 0 ? `\nRisks:\n${risks.join('\n')}` : ''}`;
+          break;
+        }
+        case 'research': {
+          const res = await safeFetchJSON<{ result: string }>(
+            `/api/leads/${selectedLead.id}/execute-action`,
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                actionType: 'research_company',
+                actionTitle: 'Deep Company Research',
+                actionDescription: `Comprehensive deep-dive analysis of ${selectedLead.companyName}`,
+                leadData: {
+                  companyName: selectedLead.companyName,
+                  industry: selectedLead.industry,
+                  website: selectedLead.website,
+                  employeeCount: selectedLead.employeeCount,
+                  revenueEstimate: selectedLead.revenueEstimate,
+                  city: selectedLead.city,
+                  country: selectedLead.country,
+                  techStack: selectedLead.techStack,
+                },
+                stage: 1,
+                previousResults: [],
+              }),
+            }
+          );
+          summary = res.result || 'Research completed.';
+          break;
+        }
+        case 'outreach': {
+          const res = await safeFetchJSON<{ result: string }>(
+            `/api/leads/${selectedLead.id}/execute-action`,
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                actionType: 'compose_outreach',
+                actionTitle: 'Draft Outreach Message',
+                actionDescription: `Personalized outreach draft for ${selectedLead.companyName}`,
+                leadData: {
+                  companyName: selectedLead.companyName,
+                  industry: selectedLead.industry,
+                  keyContactName: selectedLead.keyContactName,
+                  keyContactTitle: selectedLead.keyContactTitle,
+                  leadScore: selectedLead.leadScore,
+                  leadTier: selectedLead.leadTier,
+                  city: selectedLead.city,
+                  country: selectedLead.country,
+                },
+                stage: 1,
+                previousResults: [],
+              }),
+            }
+          );
+          summary = res.result || 'Draft completed.';
+          break;
+        }
+        default:
+          summary = 'Unknown action.';
+      }
+    } catch (err) {
+      failed = true;
+      summary = `The action failed: ${err instanceof Error ? err.message : 'unknown error'}. Please try again.`;
+    }
+
+    setAgentMessages(prev => [...prev, {
+      id: `agent-action-${Date.now()}`,
+      role: 'assistant',
+      content: summary,
+      timestamp: Date.now(),
+    }]);
+    setAgentIsTyping(false);
+    setAgentActionRunning(null);
+
+    if (taskId) {
+      setEnrichmentTasks(prev => prev.map(t => t.id === taskId
+        ? { ...t, status: failed ? 'failed' as const : 'completed' as const, result: summary }
+        : t));
+      if (!failed) setEnrichmentResults(prev => ({ ...prev, [taskId]: summary }));
+    }
+  }, [selectedLead, agentActionRunning, applyLeadUpdate, loadLeads]);
+
+  // Sync agent replies: sendMessage RETURNS the reply, so we append it
+  // directly — no effect mirroring of hook state (avoids setState-in-effect
+  // and duplicate-message dedupe heuristics).
 
   // Auto-scroll agent chat
   useEffect(() => {
@@ -1191,6 +1456,7 @@ ${agentInput.trim()}`;
     setAiSuggestion(null);
     setAiSuggestionLoading(false);
     setAiScoring(null);
+    setAiScoringError(null);
     setActionItems([]);
     setEnrichedData({
       discoveredContacts: [],
@@ -1203,9 +1469,16 @@ ${agentInput.trim()}`;
     // Reset enrichment tasks
     setEnrichmentTasks(prev => prev.map(t => ({ ...t, status: 'idle' as const, result: undefined, error: undefined })));
     setEnrichmentResults({});
-    // Reset agent messages
+    // Reset agent messages (both local display AND the hook's context so
+    // the previous lead's conversation never leaks into the next one)
     setAgentMessages([]);
     setAgentInput('');
+    agentClearMessages();
+    // Reset live-enrich state so the next lead doesn't show stale results
+    setLiveEnrichRunning(false);
+    setLiveEnrichSteps([]);
+    setLiveEnrichResult(null);
+    setPipelineHealthData(null);
   };
 
   const handleCloseSheet = () => {
@@ -1213,6 +1486,7 @@ ${agentInput.trim()}`;
     setAiSuggestion(null);
     setAiSuggestionLoading(false);
     setAiScoring(null);
+    setAiScoringError(null);
     setActionItems([]);
     setEnrichedData({
       discoveredContacts: [],
@@ -1225,6 +1499,11 @@ ${agentInput.trim()}`;
     setEnrichmentResults({});
     setAgentMessages([]);
     setAgentInput('');
+    agentClearMessages();
+    setLiveEnrichRunning(false);
+    setLiveEnrichSteps([]);
+    setLiveEnrichResult(null);
+    setPipelineHealthData(null);
   };
 
   // ============================================================
@@ -1913,15 +2192,37 @@ ${agentInput.trim()}`;
                       <h4 className="text-sm font-semibold mb-2 flex items-center gap-2 text-foreground/90">
                         <Building2 className="h-4 w-4 text-muted-foreground" /> Company
                       </h4>
-                      <div className="rounded-lg border border-border/15 bg-secondary/8 p-3 space-y-1.5 text-sm">
-                        {selectedLead.industry && <div className="flex justify-between"><span className="text-muted-foreground">Industry</span><span className="text-foreground/80 text-right">{selectedLead.industry}{selectedLead.subIndustry ? ` / ${selectedLead.subIndustry}` : ''}</span></div>}
-                        {selectedLead.employeeCount && <div className="flex justify-between"><span className="text-muted-foreground">Employees</span><span className="text-foreground/80">{selectedLead.employeeCount}</span></div>}
-                        {selectedLead.revenueEstimate && <div className="flex justify-between"><span className="text-muted-foreground">Revenue</span><span className="text-foreground/80">{selectedLead.revenueEstimate}</span></div>}
-                        {selectedLead.foundingYear && <div className="flex justify-between"><span className="text-muted-foreground">Founded</span><span className="text-foreground/80">{selectedLead.foundingYear}</span></div>}
-                        {selectedLead.ownershipType && <div className="flex justify-between"><span className="text-muted-foreground">Ownership</span><span className="text-foreground/80">{selectedLead.ownershipType}</span></div>}
-                        {selectedLead.techStack && <div className="flex justify-between"><span className="text-muted-foreground">Tech Stack</span><span className="text-foreground/80 text-right max-w-[60%] truncate">{selectedLead.techStack}</span></div>}
-                      </div>
+                      {selectedLead.industry || selectedLead.employeeCount || selectedLead.revenueEstimate || selectedLead.foundingYear || selectedLead.ownershipType || selectedLead.techStack ? (
+                        <div className="rounded-lg border border-border/15 bg-secondary/8 p-3 space-y-1.5 text-sm">
+                          {selectedLead.industry && <div className="flex justify-between"><span className="text-muted-foreground">Industry</span><span className="text-foreground/80 text-right">{selectedLead.industry}{selectedLead.subIndustry ? ` / ${selectedLead.subIndustry}` : ''}</span></div>}
+                          {selectedLead.employeeCount && <div className="flex justify-between"><span className="text-muted-foreground">Employees</span><span className="text-foreground/80">{selectedLead.employeeCount}</span></div>}
+                          {selectedLead.revenueEstimate && <div className="flex justify-between"><span className="text-muted-foreground">Revenue</span><span className="text-foreground/80">{selectedLead.revenueEstimate}</span></div>}
+                          {selectedLead.foundingYear && <div className="flex justify-between"><span className="text-muted-foreground">Founded</span><span className="text-foreground/80">{selectedLead.foundingYear}</span></div>}
+                          {selectedLead.ownershipType && <div className="flex justify-between"><span className="text-muted-foreground">Ownership</span><span className="text-foreground/80">{selectedLead.ownershipType}</span></div>}
+                          {selectedLead.techStack && <div className="flex justify-between gap-3"><span className="text-muted-foreground shrink-0">Tech Stack</span><span className="text-foreground/80 text-right">{(() => { try { const arr = JSON.parse(selectedLead.techStack); return Array.isArray(arr) ? arr.slice(0, 10).join(', ') : selectedLead.techStack; } catch { return selectedLead.techStack; } })()}</span></div>}
+                        </div>
+                      ) : (
+                        <div className="rounded-lg border border-dashed border-border/25 p-3 text-center">
+                          <p className="text-[11px] text-muted-foreground">No company data yet — run <span className="text-violet-400">Enrich → Web Data Enrichment</span> to fill it</p>
+                        </div>
+                      )}
                     </div>
+
+                    {/* BANT Qualification (persisted by BANT task / Live Enrich P2) */}
+                    {(selectedLead.bantBudget || selectedLead.bantSummary) && (
+                      <div>
+                        <h4 className="text-sm font-semibold mb-2 flex items-center gap-2 text-foreground/90">
+                          <Shield className="h-4 w-4 text-violet-400" /> BANT Qualification
+                        </h4>
+                        <div className="rounded-lg border border-violet-500/15 bg-violet-500/5 p-3 space-y-1.5 text-sm">
+                          {selectedLead.bantBudget && <div className="flex justify-between gap-3"><span className="text-muted-foreground shrink-0">Budget</span><span className="text-foreground/80 text-right">{selectedLead.bantBudget}</span></div>}
+                          {selectedLead.bantAuthority && <div className="flex justify-between gap-3"><span className="text-muted-foreground shrink-0">Authority</span><span className="text-foreground/80 text-right">{selectedLead.bantAuthority}</span></div>}
+                          {selectedLead.bantNeed && <div className="flex justify-between gap-3"><span className="text-muted-foreground shrink-0">Need</span><span className="text-foreground/80 text-right">{selectedLead.bantNeed}</span></div>}
+                          {selectedLead.bantTimeline && <div className="flex justify-between gap-3"><span className="text-muted-foreground shrink-0">Timeline</span><span className="text-foreground/80 text-right">{selectedLead.bantTimeline}</span></div>}
+                          {selectedLead.bantSummary && <div className="pt-1.5 border-t border-violet-500/10 text-[11px] text-foreground/70 leading-relaxed">{selectedLead.bantSummary}</div>}
+                        </div>
+                      </div>
+                    )}
 
                     {/* Location */}
                     {(selectedLead.city || selectedLead.hqAddress) && (
@@ -1941,67 +2242,79 @@ ${agentInput.trim()}`;
                       <h4 className="text-sm font-semibold mb-2 flex items-center gap-2 text-foreground/90">
                         <Users className="h-4 w-4 text-muted-foreground" /> Key Contacts
                       </h4>
-                      <div className="space-y-2">
-                        {selectedLead.ceoName && (
-                          <div className="rounded-lg border border-border/15 bg-secondary/8 p-2.5 flex items-center gap-3">
-                            <div className="flex h-8 w-8 items-center justify-center rounded-full bg-gradient-to-br from-violet-500/20 to-purple-500/20 text-violet-400 text-xs font-bold ring-1 ring-violet-500/20">
-                              {selectedLead.ceoName.charAt(0)}
-                            </div>
-                            <div>
-                              <div className="font-medium text-sm text-foreground/90">{selectedLead.ceoName}</div>
-                              <div className="text-xs text-muted-foreground">CEO{selectedLead.ceoEmail ? ` · ${selectedLead.ceoEmail}` : ''}</div>
-                            </div>
-                          </div>
-                        )}
-                        {selectedLead.keyContactName && (
-                          <div className="rounded-lg border border-border/15 bg-secondary/8 p-2.5 flex items-center gap-3">
-                            <div className="flex h-8 w-8 items-center justify-center rounded-full bg-gradient-to-br from-blue-500/20 to-cyan-500/20 text-blue-400 text-xs font-bold ring-1 ring-blue-500/20">
-                              {selectedLead.keyContactName.charAt(0)}
-                            </div>
-                            <div>
-                              <div className="font-medium text-sm text-foreground/90">{selectedLead.keyContactName}</div>
-                              <div className="text-xs text-muted-foreground">
-                                {selectedLead.keyContactTitle || 'Key Contact'}{selectedLead.keyContactEmail ? ` · ${selectedLead.keyContactEmail}` : ''}
+                      {selectedLead.ceoName || selectedLead.keyContactName ? (
+                        <div className="space-y-2">
+                          {selectedLead.ceoName && (
+                            <div className="rounded-lg border border-border/15 bg-secondary/8 p-2.5 flex items-center gap-3">
+                              <div className="flex h-8 w-8 items-center justify-center rounded-full bg-gradient-to-br from-violet-500/20 to-purple-500/20 text-violet-400 text-xs font-bold ring-1 ring-violet-500/20">
+                                {selectedLead.ceoName.charAt(0)}
+                              </div>
+                              <div>
+                                <div className="font-medium text-sm text-foreground/90">{selectedLead.ceoName}</div>
+                                <div className="text-xs text-muted-foreground">CEO{selectedLead.ceoEmail ? ` · ${selectedLead.ceoEmail}` : ''}</div>
                               </div>
                             </div>
-                          </div>
-                        )}
-                      </div>
+                          )}
+                          {selectedLead.keyContactName && (
+                            <div className="rounded-lg border border-border/15 bg-secondary/8 p-2.5 flex items-center gap-3">
+                              <div className="flex h-8 w-8 items-center justify-center rounded-full bg-gradient-to-br from-blue-500/20 to-cyan-500/20 text-blue-400 text-xs font-bold ring-1 ring-blue-500/20">
+                                {selectedLead.keyContactName.charAt(0)}
+                              </div>
+                              <div>
+                                <div className="font-medium text-sm text-foreground/90">{selectedLead.keyContactName}</div>
+                                <div className="text-xs text-muted-foreground">
+                                  {selectedLead.keyContactTitle || 'Key Contact'}{selectedLead.keyContactEmail ? ` · ${selectedLead.keyContactEmail}` : ''}
+                                </div>
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                      ) : (
+                        <div className="rounded-lg border border-dashed border-border/25 p-3 text-center">
+                          <p className="text-[11px] text-muted-foreground">No contacts yet — try the Agent tab's <span className="text-blue-400">Find decision makers</span> action</p>
+                        </div>
+                      )}
                     </div>
 
                     {/* Contact Channels */}
                     <div>
                       <h4 className="text-sm font-semibold mb-2 text-foreground/90">Contact Channels</h4>
-                      <div className="space-y-1.5 text-sm">
-                        {selectedLead.phoneMain && (
-                          <div className="flex items-center gap-2 text-muted-foreground hover:text-foreground/80 transition-colors">
-                            <Phone className="h-3.5 w-3.5" />
-                            {selectedLead.phoneMain}
-                          </div>
-                        )}
-                        {selectedLead.generalEmail && (
-                          <div className="flex items-center gap-2 text-muted-foreground hover:text-foreground/80 transition-colors">
-                            <Mail className="h-3.5 w-3.5" />
-                            {selectedLead.generalEmail}
-                          </div>
-                        )}
-                        {selectedLead.website && (
-                          <div className="flex items-center gap-2">
-                            <Globe className="h-3.5 w-3.5 text-muted-foreground" />
-                            <a href={selectedLead.website} target="_blank" rel="noopener noreferrer" className="text-emerald-400 hover:text-emerald-300 transition-colors">
-                              {selectedLead.website.replace('https://', '')}
-                            </a>
-                          </div>
-                        )}
-                        {selectedLead.linkedinUrl && (
-                          <div className="flex items-center gap-2">
-                            <span className="text-[10px] font-bold text-cyan-400">in</span>
-                            <a href={selectedLead.linkedinUrl} target="_blank" rel="noopener noreferrer" className="text-cyan-400 hover:text-cyan-300 text-xs transition-colors">
-                              LinkedIn
-                            </a>
-                          </div>
-                        )}
-                      </div>
+                      {selectedLead.phoneMain || selectedLead.generalEmail || selectedLead.website || selectedLead.linkedinUrl ? (
+                        <div className="space-y-1.5 text-sm">
+                          {selectedLead.phoneMain && (
+                            <div className="flex items-center gap-2 text-muted-foreground hover:text-foreground/80 transition-colors">
+                              <Phone className="h-3.5 w-3.5" />
+                              {selectedLead.phoneMain}
+                            </div>
+                          )}
+                          {selectedLead.generalEmail && (
+                            <div className="flex items-center gap-2 text-muted-foreground hover:text-foreground/80 transition-colors">
+                              <Mail className="h-3.5 w-3.5" />
+                              {selectedLead.generalEmail}
+                            </div>
+                          )}
+                          {selectedLead.website && (
+                            <div className="flex items-center gap-2">
+                              <Globe className="h-3.5 w-3.5 text-muted-foreground" />
+                              <a href={selectedLead.website} target="_blank" rel="noopener noreferrer" className="text-emerald-400 hover:text-emerald-300 transition-colors">
+                                {selectedLead.website.replace('https://', '')}
+                              </a>
+                            </div>
+                          )}
+                          {selectedLead.linkedinUrl && (
+                            <div className="flex items-center gap-2">
+                              <span className="text-[10px] font-bold text-cyan-400">in</span>
+                              <a href={selectedLead.linkedinUrl} target="_blank" rel="noopener noreferrer" className="text-cyan-400 hover:text-cyan-300 text-xs transition-colors">
+                                LinkedIn
+                              </a>
+                            </div>
+                          )}
+                        </div>
+                      ) : (
+                        <div className="rounded-lg border border-dashed border-border/25 p-3 text-center">
+                          <p className="text-[11px] text-muted-foreground">No contact channels yet — run <span className="text-violet-400">Enrich → Web Data Enrichment</span></p>
+                        </div>
+                      )}
                     </div>
 
                     {/* AI Suggested Next Action — Compact */}
@@ -2094,6 +2407,7 @@ ${agentInput.trim()}`;
                       <div>Discovered: {new Date(selectedLead.discoveredAt).toLocaleDateString()}</div>
                       {selectedLead.enrichedAt && <div>Enriched: {new Date(selectedLead.enrichedAt).toLocaleDateString()}</div>}
                       {selectedLead.qualifiedAt && <div>Qualified: {new Date(selectedLead.qualifiedAt).toLocaleDateString()}</div>}
+                      {selectedLead.contactedAt && <div>Contacted: {new Date(selectedLead.contactedAt).toLocaleDateString()}</div>}
                     </div>
 
                     {/* Delete */}
@@ -2206,7 +2520,7 @@ ${agentInput.trim()}`;
                                 <p className="text-[11px] text-muted-foreground/80 leading-relaxed">{task.description}</p>
 
                                 {/* Show result preview if completed */}
-                                {isDone && task.result && (
+                                {isDone && !!task.result && (
                                   <div className="mt-2 p-2.5 rounded-lg bg-secondary/15 border border-border/10 text-[11px] text-foreground/70 leading-relaxed max-h-28 overflow-y-auto">
                                     {typeof task.result === 'string'
                                       ? task.result.slice(0, 300)
@@ -2250,7 +2564,7 @@ ${agentInput.trim()}`;
                     </div>
 
                     {/* AI Scoring Deep Panel (if result available from enrich tab) */}
-                    {enrichmentResults['ai_score'] && (
+                    {!!enrichmentResults['ai_score'] && (
                       <div className="rounded-xl border border-violet-500/15 bg-violet-500/5 p-4 space-y-3">
                         <h5 className="text-xs font-semibold text-violet-400 flex items-center gap-1.5">
                           <Gauge style={{ width: 14, height: 14 }} />
@@ -2305,7 +2619,7 @@ ${agentInput.trim()}`;
                 {activePanelTab === 'live' && (
                   <div className="p-5 space-y-4">
                     {/* Live Enrich Hero Card */}
-                    <div className="rounded-xl border border-gradient-from-orange-500/20 to-red-500/20 bg-gradient-to-br from-orange-500/8 via-card to-red-500/5 p-4">
+                    <div className="rounded-xl border border-orange-500/20 bg-gradient-to-br from-orange-500/8 via-card to-red-500/5 p-4">
                       <div className="flex items-center justify-between mb-3">
                         <div className="flex items-center gap-2.5">
                           <div className="relative flex h-9 w-9 items-center justify-center rounded-lg bg-gradient-to-br from-orange-500/20 to-red-500/20 ring-1 ring-orange-500/20">
@@ -2508,17 +2822,20 @@ ${agentInput.trim()}`;
                     )}
 
                     {/* Tier Upgrade Result */}
-                    {liveEnrichResult?.tierUpgrade && (
+                    {(() => {
+                      const tierUpgrade = liveEnrichResult?.tierUpgrade;
+                      if (!tierUpgrade) return null;
+                      return (
                       <div className={cn(
                         'rounded-xl border p-4',
-                        liveEnrichResult.tierUpgrade.newTier === 'super_hot'
+                        tierUpgrade.newTier === 'super_hot'
                           ? 'border-orange-500/25 bg-gradient-to-br from-orange-500/8 via-card to-red-500/5'
-                          : liveEnrichResult.tierUpgrade.previousTier !== liveEnrichResult.tierUpgrade.newTier
+                          : tierUpgrade.previousTier !== tierUpgrade.newTier
                           ? 'border-emerald-500/20 bg-emerald-500/5'
                           : 'border-border/20 bg-secondary/5'
                       )}>
                         <div className="flex items-center gap-2.5 mb-3">
-                          {liveEnrichResult.tierUpgrade.newTier === 'super_hot' ? (
+                          {tierUpgrade.newTier === 'super_hot' ? (
                             <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-gradient-to-br from-orange-500/20 to-red-500/20 ring-1 ring-orange-500/25">
                               <Zap className="h-5 w-5 text-orange-400" />
                             </div>
@@ -2529,14 +2846,14 @@ ${agentInput.trim()}`;
                           )}
                           <div>
                             <h4 className="text-sm font-semibold text-foreground/90">
-                              {liveEnrichResult.tierUpgrade.newTier === 'super_hot'
+                              {tierUpgrade.newTier === 'super_hot'
                                 ? 'Super Hot Achieved!'
-                                : liveEnrichResult.tierUpgrade.previousTier !== liveEnrichResult.tierUpgrade.newTier
+                                : tierUpgrade.previousTier !== tierUpgrade.newTier
                                 ? 'Tier Upgraded!'
                                 : 'Tier Analysis Complete'}
                             </h4>
                             <p className="text-[10px] text-muted-foreground">
-                              {liveEnrichResult.tierUpgrade.upgradeReason}
+                              {tierUpgrade.upgradeReason}
                             </p>
                           </div>
                         </div>
@@ -2545,31 +2862,31 @@ ${agentInput.trim()}`;
                         <div className="grid grid-cols-2 gap-3 mb-3">
                           <div className="rounded-lg bg-secondary/15 p-2.5 text-center">
                             <div className="text-[9px] text-muted-foreground mb-1">Before</div>
-                            <Badge variant="outline" className={`text-[10px] ${TIER_COLORS[liveEnrichResult.tierUpgrade.previousTier as LeadTier] || ''}`}>
-                              {liveEnrichResult.tierUpgrade.previousTier}
+                            <Badge variant="outline" className={`text-[10px] ${TIER_COLORS[tierUpgrade.previousTier as LeadTier] || ''}`}>
+                              {tierUpgrade.previousTier}
                             </Badge>
-                            <div className="text-sm font-bold text-foreground/70 mt-1">{liveEnrichResult.tierUpgrade.previousScore}/100</div>
+                            <div className="text-sm font-bold text-foreground/70 mt-1">{tierUpgrade.previousScore}/100</div>
                           </div>
                           <div className="rounded-lg bg-secondary/15 p-2.5 text-center">
                             <div className="text-[9px] text-muted-foreground mb-1">After</div>
-                            <Badge variant="outline" className={`text-[10px] ${TIER_COLORS[liveEnrichResult.tierUpgrade.newTier as LeadTier] || ''}`}>
-                              {liveEnrichResult.tierUpgrade.newTier}
+                            <Badge variant="outline" className={`text-[10px] ${TIER_COLORS[tierUpgrade.newTier as LeadTier] || ''}`}>
+                              {tierUpgrade.newTier}
                             </Badge>
-                            <div className="text-sm font-bold text-foreground/90 mt-1">{liveEnrichResult.tierUpgrade.newScore}/100</div>
+                            <div className="text-sm font-bold text-foreground/90 mt-1">{tierUpgrade.newScore}/100</div>
                           </div>
                         </div>
 
                         {/* Upgrade Path */}
-                        {liveEnrichResult.tierUpgrade.upgradePath.length > 0 && (
+                        {tierUpgrade.upgradePath.length > 0 && (
                           <div className="mb-3">
                             <div className="text-[10px] text-muted-foreground mb-1.5">Upgrade Path</div>
                             <div className="flex items-center gap-1 flex-wrap">
-                              {liveEnrichResult.tierUpgrade.upgradePath.map((tier, idx) => (
+                              {tierUpgrade.upgradePath.map((tier, idx) => (
                                 <React.Fragment key={tier}>
                                   <Badge variant="outline" className={`text-[9px] ${TIER_COLORS[tier as LeadTier] || ''}`}>
                                     {tier === 'super_hot' ? 'SUPER HOT' : tier}
                                   </Badge>
-                                  {idx < liveEnrichResult.tierUpgrade.upgradePath.length - 1 && (
+                                  {idx < tierUpgrade.upgradePath.length - 1 && (
                                     <ArrowRight className="h-3 w-3 text-muted-foreground/40" />
                                   )}
                                 </React.Fragment>
@@ -2579,11 +2896,11 @@ ${agentInput.trim()}`;
                         )}
 
                         {/* Remaining Gaps */}
-                        {liveEnrichResult.tierUpgrade.remainingGaps.length > 0 && (
+                        {tierUpgrade.remainingGaps.length > 0 && (
                           <div className="mb-3">
-                            <div className="text-[10px] text-muted-foreground mb-1.5">Remaining Gaps to Super Hot</div>
+                            <div className="text-[10px] text-muted-foreground mb-1.5">Remaining Data Gaps</div>
                             <div className="space-y-1">
-                              {liveEnrichResult.tierUpgrade.remainingGaps.map((gap, idx) => (
+                              {tierUpgrade.remainingGaps.map((gap, idx) => (
                                 <div key={idx} className="flex items-center gap-2 text-[11px] text-foreground/70">
                                   <Circle className="h-2 w-2 text-amber-400/60 shrink-0" />
                                   {gap}
@@ -2594,11 +2911,11 @@ ${agentInput.trim()}`;
                         )}
 
                         {/* Recommended Actions */}
-                        {liveEnrichResult.tierUpgrade.recommendedActions.length > 0 && (
+                        {tierUpgrade.recommendedActions.length > 0 && (
                           <div>
                             <div className="text-[10px] text-muted-foreground mb-1.5">Recommended Next Actions</div>
                             <div className="space-y-1.5">
-                              {liveEnrichResult.tierUpgrade.recommendedActions.slice(0, 5).map((action, idx) => (
+                              {tierUpgrade.recommendedActions.slice(0, 5).map((action, idx) => (
                                 <div key={idx} className="flex items-start gap-2 p-2 rounded-lg bg-secondary/10 border border-border/10">
                                   <div className="flex h-5 w-5 items-center justify-center rounded-full bg-blue-500/10 text-blue-400 text-[9px] font-bold shrink-0 mt-0.5">
                                     {idx + 1}
@@ -2611,77 +2928,59 @@ ${agentInput.trim()}`;
                         )}
 
                         {/* Confidence Score */}
-                        {liveEnrichResult.tierUpgrade.confidence > 0 && (
+                        {tierUpgrade.confidence > 0 && (
                           <div className="mt-3 pt-3 border-t border-border/15">
                             <div className="flex items-center justify-between">
                               <span className="text-[10px] text-muted-foreground">Upgrade Confidence</span>
-                              <span className="text-[11px] font-semibold text-foreground/80">{Math.round(liveEnrichResult.tierUpgrade.confidence * 100)}%</span>
+                              <span className="text-[11px] font-semibold text-foreground/80">{Math.round(tierUpgrade.confidence * 100)}%</span>
                             </div>
                             <div className="mt-1 h-1.5 rounded-full bg-secondary/30 overflow-hidden">
                               <div
                                 className="h-full rounded-full bg-gradient-to-r from-orange-400 to-red-400 transition-all duration-700"
-                                style={{ width: `${Math.round(liveEnrichResult.tierUpgrade.confidence * 100)}%` }}
+                                style={{ width: `${Math.round(tierUpgrade.confidence * 100)}%` }}
                               />
                             </div>
                           </div>
                         )}
                       </div>
-                    )}
+                      );
+                    })()}
 
-                    {/* Pipeline Health (from API) */}
+                    {/* Pipeline Health (per-lead, real metrics from the pipeline run) */}
                     {pipelineHealthData && (
                       <div className="rounded-xl border border-border/20 bg-secondary/5 p-4">
                         <h5 className="text-xs font-semibold text-foreground/80 flex items-center gap-1.5 mb-3">
                           <Activity className="h-3.5 w-3.5 text-cyan-400" />
-                          Pipeline Health Overview
+                          Pipeline Health — This Run
                         </h5>
                         <div className="grid grid-cols-2 gap-2.5">
                           <div className="rounded-lg bg-secondary/15 p-2.5">
-                            <div className="text-[9px] text-muted-foreground mb-0.5">Total Leads</div>
-                            <div className="text-sm font-bold text-foreground/90">{pipelineHealthData.totalLeads as number || 0}</div>
+                            <div className="text-[9px] text-muted-foreground mb-0.5">Fields Enriched</div>
+                            <div className="text-sm font-bold text-violet-400">{(pipelineHealthData.fieldsEnriched as number) || 0}</div>
                           </div>
                           <div className="rounded-lg bg-secondary/15 p-2.5">
-                            <div className="text-[9px] text-muted-foreground mb-0.5">Super Hot Rate</div>
-                            <div className="text-sm font-bold text-orange-400">{((pipelineHealthData.superHot as Record<string, number>)?.rate || 0)}%</div>
+                            <div className="text-[9px] text-muted-foreground mb-0.5">Score Improvement</div>
+                            <div className="text-sm font-bold text-emerald-400">
+                              {(pipelineHealthData.scoreImprovement as number) > 0 ? '+' : ''}{(pipelineHealthData.scoreImprovement as number) || 0}
+                            </div>
                           </div>
                           <div className="rounded-lg bg-secondary/15 p-2.5">
-                            <div className="text-[9px] text-muted-foreground mb-0.5">Enrichment Rate</div>
-                            <div className="text-sm font-bold text-violet-400">{((pipelineHealthData.enrichment as Record<string, number>)?.enrichedRate || 0)}%</div>
+                            <div className="text-[9px] text-muted-foreground mb-0.5">Data Completeness</div>
+                            <div className="text-sm font-bold text-cyan-400">
+                              {(pipelineHealthData.dataCompletenessBefore as number) || 0}% → {(pipelineHealthData.dataCompletenessAfter as number) || 0}%
+                            </div>
                           </div>
                           <div className="rounded-lg bg-secondary/15 p-2.5">
                             <div className="text-[9px] text-muted-foreground mb-0.5">Pipeline Efficiency</div>
-                            <div className="text-sm font-bold text-emerald-400">{pipelineHealthData.pipelineEfficiency as number || 0}%</div>
+                            <div className="text-sm font-bold text-orange-400">{(pipelineHealthData.pipelineEfficiency as number) || 0}%</div>
                           </div>
                         </div>
 
-                        {/* Tier Distribution */}
-                        {(pipelineHealthData.tierDistribution as Record<string, number>) && (
-                          <div className="mt-3 pt-3 border-t border-border/15">
-                            <div className="text-[9px] text-muted-foreground mb-1.5">Tier Distribution</div>
-                            <div className="flex gap-1.5">
-                              {Object.entries(pipelineHealthData.tierDistribution as Record<string, number>).map(([tier, count]) => {
-                                const total = pipelineHealthData.totalLeads as number || 1;
-                                const pct = Math.round((count / total) * 100);
-                                return (
-                                  <div key={tier} className="flex-1 text-center">
-                                    <div className="h-1.5 rounded-full bg-secondary/30 overflow-hidden mb-1">
-                                      <div
-                                        className={cn(
-                                          'h-full rounded-full',
-                                          tier === 'super_hot' ? 'bg-gradient-to-r from-orange-400 to-red-400' :
-                                          tier === 'hot' ? 'bg-red-400' :
-                                          tier === 'warm' ? 'bg-amber-400' :
-                                          tier === 'cold' ? 'bg-blue-400' : 'bg-gray-400'
-                                        )}
-                                        style={{ width: `${pct}%` }}
-                                      />
-                                    </div>
-                                    <div className="text-[8px] text-muted-foreground">{tier === 'super_hot' ? 'SUPER' : tier.slice(0, 4)}</div>
-                                    <div className="text-[9px] font-semibold text-foreground/70">{count}</div>
-                                  </div>
-                                );
-                              })}
-                            </div>
+                        {/* Tier upgrade achieved indicator */}
+                        {(pipelineHealthData.tierUpgradeAchieved as boolean) && (
+                          <div className="mt-3 pt-3 border-t border-border/15 flex items-center gap-2">
+                            <TrendingUp className="h-3.5 w-3.5 text-emerald-400" />
+                            <span className="text-[11px] text-emerald-400 font-medium">Tier upgrade achieved in this run</span>
                           </div>
                         )}
                       </div>
@@ -2774,39 +3073,8 @@ ${agentInput.trim()}`;
                           <div className="text-center space-y-1.5">
                             <h4 className="text-sm font-semibold text-foreground/80">AI Agent Ready</h4>
                             <p className="text-[11px] text-muted-foreground max-w-[280px]">
-                              Ask me to enrich, score, research, or analyze this lead. I have full access to all 9 enrichment capabilities.
+                              Ask me anything about this lead — or run a real enrichment action with one click below. Actions run live pipelines and save results to the lead.
                             </p>
-                          </div>
-                          {/* Quick action prompts */}
-                          <div className="flex flex-wrap justify-center gap-1.5 max-w-[320px]">
-                            {[
-                              { label: 'Enrich this lead', icon: Wand2, color: 'violet' },
-                              { label: 'Predict conversion', icon: TrendingUp, color: 'cyan' },
-                              { label: 'Research company', icon: Scan, color: 'indigo' },
-                              { label: 'Score with AI', icon: Gauge, color: 'emerald' },
-                              { label: 'Find decision makers', icon: UserSearch, color: 'blue' },
-                              { label: 'Draft outreach', icon: MessageSquare, color: 'amber' },
-                            ].map((prompt, idx) => (
-                              <button
-                                key={idx}
-                                className={cn(
-                                  'flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-[10px] font-medium border transition-all duration-200',
-                                  prompt.color === 'violet' ? 'border-violet-500/15 text-violet-400 bg-violet-500/5 hover:bg-violet-500/15' :
-                                  prompt.color === 'cyan' ? 'border-cyan-500/15 text-cyan-400 bg-cyan-500/5 hover:bg-cyan-500/15' :
-                                  prompt.color === 'indigo' ? 'border-indigo-500/15 text-indigo-400 bg-indigo-500/5 hover:bg-indigo-500/15' :
-                                  prompt.color === 'emerald' ? 'border-emerald-500/15 text-emerald-400 bg-emerald-500/5 hover:bg-emerald-500/15' :
-                                  prompt.color === 'blue' ? 'border-blue-500/15 text-blue-400 bg-blue-500/5 hover:bg-blue-500/15' :
-                                  'border-amber-500/15 text-amber-400 bg-amber-500/5 hover:bg-amber-500/15'
-                                )}
-                                onClick={() => {
-                                  setAgentInput(prompt.label);
-                                  setTimeout(() => agentInputRef.current?.focus(), 50);
-                                }}
-                              >
-                                <prompt.icon style={{ width: 10, height: 10 }} />
-                                {prompt.label}
-                              </button>
-                            ))}
                           </div>
                         </div>
                       )}
@@ -2858,8 +3126,49 @@ ${agentInput.trim()}`;
                       <div ref={agentChatEndRef} />
                     </div>
 
+                    {/* Quick actions — real enrichment pipelines (always visible) */}
+                    <div className="px-4 pt-2.5 pb-0 border-t border-border/15 bg-secondary/5">
+                      <div className="text-[9px] uppercase tracking-wide text-muted-foreground/60 mb-1.5">Quick actions — run live pipelines on this lead</div>
+                      <div className="flex flex-wrap gap-1.5 pb-1">
+                        {[
+                          { id: 'enrich', label: 'Enrich this lead', icon: Wand2, color: 'violet' },
+                          { id: 'contacts', label: 'Find decision makers', icon: UserSearch, color: 'blue' },
+                          { id: 'score', label: 'Score with AI', icon: Gauge, color: 'emerald' },
+                          { id: 'conversion', label: 'Predict conversion', icon: TrendingUp, color: 'cyan' },
+                          { id: 'research', label: 'Research company', icon: Scan, color: 'indigo' },
+                          { id: 'outreach', label: 'Draft outreach', icon: MessageSquare, color: 'amber' },
+                        ].map((prompt) => {
+                          const isRunningThis = agentActionRunning === prompt.id;
+                          return (
+                            <button
+                              key={prompt.id}
+                              className={cn(
+                                'flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-[10px] font-medium border transition-all duration-200',
+                                prompt.color === 'violet' ? 'border-violet-500/15 text-violet-400 bg-violet-500/5 hover:bg-violet-500/15' :
+                                prompt.color === 'cyan' ? 'border-cyan-500/15 text-cyan-400 bg-cyan-500/5 hover:bg-cyan-500/15' :
+                                prompt.color === 'indigo' ? 'border-indigo-500/15 text-indigo-400 bg-indigo-500/5 hover:bg-indigo-500/15' :
+                                prompt.color === 'emerald' ? 'border-emerald-500/15 text-emerald-400 bg-emerald-500/5 hover:bg-emerald-500/15' :
+                                prompt.color === 'blue' ? 'border-blue-500/15 text-blue-400 bg-blue-500/5 hover:bg-blue-500/15' :
+                                'border-amber-500/15 text-amber-400 bg-amber-500/5 hover:bg-amber-500/15',
+                                isRunningThis && 'animate-pulse'
+                              )}
+                              onClick={() => runAgentAction(prompt.id, prompt.label)}
+                              disabled={!!agentActionRunning || agentIsTyping || agentChatLoading}
+                            >
+                              {isRunningThis ? (
+                                <Loader2 style={{ width: 10, height: 10 }} className="animate-spin" />
+                              ) : (
+                                <prompt.icon style={{ width: 10, height: 10 }} />
+                              )}
+                              {isRunningThis ? 'Running...' : prompt.label}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+
                     {/* Chat Input */}
-                    <div className="px-4 py-3 border-t border-border/15 bg-secondary/5">
+                    <div className="px-4 py-3 bg-secondary/5">
                       <div className="flex items-center gap-2">
                         <div className="relative flex-1">
                           <Input

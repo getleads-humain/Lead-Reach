@@ -20,6 +20,13 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { db } from '@/lib/db';
 import { callLLMForJSON, MODEL_PRIMARY } from '@/lib/llm';
+import {
+  clampScore,
+  computeDataCompleteness,
+  compositeScore,
+  getTierForScore,
+  nextStage,
+} from '@/lib/leads/scoring';
 
 export const maxDuration = 120;
 export const dynamic = 'force-dynamic';
@@ -95,14 +102,13 @@ export async function POST(
 
 {
   "overallScore": number (0-100),
-  "tier": "super_hot" | "hot" | "warm" | "cold",
+  "tier": "super_hot" | "hot" | "warm" | "cold" | "unqualified",
   "confidence": number (0-1),
   "dimensions": {
-    "firmographic": { "score": 0-100, "rationale": "1-2 sentences with specific data" },
-    "technographic": { "score": 0-100, "rationale": "1-2 sentences" },
-    "behavioral": { "score": 0-100, "rationale": "1-2 sentences" },
-    "situational": { "score": 0-100, "rationale": "1-2 sentences" },
-    "economic": { "score": 0-100, "rationale": "1-2 sentences" }
+    "firmographicScore": { "score": 0-100, "rationale": "1-2 sentences with specific data" },
+    "intentScore": { "score": 0-100, "rationale": "1-2 sentences" },
+    "reachabilityScore": { "score": 0-100, "rationale": "1-2 sentences" },
+    "strategicScore": { "score": 0-100, "rationale": "1-2 sentences" }
   },
   "signals": {
     "positive": ["Signal 1", "Signal 2"],
@@ -120,6 +126,12 @@ export async function POST(
   "nextBestChannel": "email" | "linkedin" | "phone",
   "outreachAngle": "1-2 sentence recommended angle for outreach"
 }
+
+The four dimensions are the platform's canonical scoring dimensions (data completeness is computed separately from the actual filled fields):
+- firmographicScore: industry/size/revenue/geo fit
+- intentScore: buying signals, engagement, timing
+- reachabilityScore: ability to actually reach a decision maker (contacts, email, phone, linkedin)
+- strategicScore: strategic account value (growth, tech fit, market position)
 
 Rules:
 - Use 50 as the neutral midpoint when data is missing — don't default to 0.
@@ -150,25 +162,46 @@ Rules:
     if (!scoring) {
       return NextResponse.json({
         scoring: getDefaultScoring(leadSnapshot),
+        degraded: true,
       });
     }
 
-    // Normalize tier
-    const validTiers = new Set(['super_hot', 'hot', 'warm', 'cold']);
-    if (!validTiers.has(scoring.tier || '')) {
-      const score = scoring.overallScore ?? 50;
-      scoring.tier = score >= 88 ? 'super_hot' : score >= 70 ? 'hot' : score >= 40 ? 'warm' : 'cold';
-    }
+    // Canonical dimension scores → persist the platform's 5 score columns.
+    // dataCompleteness is DETERMINISTIC (computed from filled fields), and
+    // overallScore/tier are rebuilt from the canonical weights — the LLM's
+    // own overallScore is advisory only, so scoring can never drift from
+    // the stored dimensions.
+    const dims = scoring.dimensions || {};
+    const firmographicScore = clampScore(dims.firmographicScore?.score ?? lead.firmographicScore ?? 40);
+    const intentScore = clampScore(dims.intentScore?.score ?? lead.intentScore ?? 40);
+    const reachabilityScore = clampScore(dims.reachabilityScore?.score ?? lead.reachabilityScore ?? 40);
+    const strategicScore = clampScore(dims.strategicScore?.score ?? lead.strategicScore ?? 40);
+    const dataCompleteness = computeDataCompleteness(lead as unknown as Record<string, unknown>);
 
-    // Optionally persist the updated score/tier
+    const overallScore = compositeScore({
+      firmographicScore, intentScore, reachabilityScore, strategicScore, dataCompleteness,
+    });
+    const tier = getTierForScore(overallScore);
+
+    scoring.overallScore = overallScore;
+    scoring.tier = tier;
+
+    // Optionally persist ALL dimension scores + recomputed composite
     if (applyUpdate) {
       try {
+        const stage = nextStage(lead.stage, overallScore);
         await db.lead.update({
           where: { id: leadId },
           data: {
-            leadScore: typeof scoring.overallScore === 'number' ? scoring.overallScore : lead.leadScore,
-            leadTier: scoring.tier as 'super_hot' | 'hot' | 'warm' | 'cold',
-            stage: lead.stage === 'new' ? 'qualified' : lead.stage,
+            firmographicScore,
+            intentScore,
+            reachabilityScore,
+            strategicScore,
+            dataCompleteness,
+            leadScore: overallScore,
+            leadTier: tier,
+            stage,
+            ...(stage === 'qualified' && !lead.qualifiedAt ? { qualifiedAt: new Date() } : {}),
           },
         });
       } catch (updateError) {
@@ -176,7 +209,7 @@ Rules:
       }
     }
 
-    return NextResponse.json({ scoring, applied: applyUpdate });
+    return NextResponse.json({ scoring, applied: applyUpdate, lead: applyUpdate ? await db.lead.findUnique({ where: { id: leadId } }) : undefined });
   } catch (error) {
     console.error('[leads/ai-score] Error:', error);
     return NextResponse.json(
@@ -188,17 +221,16 @@ Rules:
 
 function getDefaultScoring(snapshot: { currentScore: number | null; currentTier: string | null; company: { industry: string | null; revenueEstimate: string | null; employeeCount: string | null } }) {
   const score = snapshot.currentScore ?? 50;
-  const tier = score >= 88 ? 'super_hot' : score >= 70 ? 'hot' : score >= 40 ? 'warm' : 'cold';
+  const tier = getTierForScore(score);
   return {
     overallScore: score,
     tier,
     confidence: 0.4,
     dimensions: {
-      firmographic: { score, rationale: `Based on industry: ${snapshot.company.industry || 'unknown'}.` },
-      technographic: { score: 50, rationale: 'Limited technographic data available.' },
-      behavioral: { score: 50, rationale: 'No behavioral signals captured yet.' },
-      situational: { score: 50, rationale: 'No situational triggers identified.' },
-      economic: { score, rationale: `Revenue estimate: ${snapshot.company.revenueEstimate || 'unknown'}.` },
+      firmographicScore: { score, rationale: `Based on industry: ${snapshot.company.industry || 'unknown'}.` },
+      intentScore: { score: 50, rationale: 'Limited intent data available.' },
+      reachabilityScore: { score: 50, rationale: 'Limited reachability data available.' },
+      strategicScore: { score: 50, rationale: 'Limited strategic data available.' },
     },
     signals: {
       positive: [],

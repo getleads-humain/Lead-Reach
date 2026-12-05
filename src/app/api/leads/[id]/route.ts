@@ -1,6 +1,27 @@
 import { db } from '@/lib/db';
 import { NextRequest, NextResponse } from 'next/server';
 
+/**
+ * GET /api/leads/[id] — fetch a single lead (with campaign name).
+ * Used by the lead-detail panel to refresh itself after enrichment.
+ */
+export async function GET(_request: NextRequest, { params }: { params: Promise<{ id: string }> }) {
+  try {
+    const { id } = await params;
+    const lead = await db.lead.findUnique({
+      where: { id },
+      include: { campaign: { select: { name: true } } },
+    });
+    if (!lead) {
+      return NextResponse.json({ error: 'Lead not found' }, { status: 404 });
+    }
+    return NextResponse.json({ lead });
+  } catch (error) {
+    console.error('Error fetching lead:', error);
+    return NextResponse.json({ error: 'Failed to fetch lead' }, { status: 500 });
+  }
+}
+
 export async function PUT(request: NextRequest, { params }: { params: Promise<{ id: string }> }) {
   try {
     const { id } = await params;
@@ -18,6 +39,7 @@ export async function PUT(request: NextRequest, { params }: { params: Promise<{ 
       'phoneMain', 'phoneDirect', 'generalEmail', 'supportEmail',
       'ceoName', 'ceoEmail', 'keyContactName', 'keyContactTitle', 'keyContactEmail',
       'employeeCount', 'revenueEstimate', 'foundingYear', 'ownershipType',
+      'bantBudget', 'bantAuthority', 'bantNeed', 'bantTimeline', 'bantSummary',
       'linkedinUrl', 'twitterHandle', 'facebookPage', 'techStack',
       'leadScore', 'leadTier', 'firmographicScore', 'intentScore', 'reachabilityScore', 'strategicScore', 'dataCompleteness',
       'stage', 'notes', 'sources',
