@@ -1426,3 +1426,20 @@ Stage Summary:
 - OpsLoop false-failure noise eliminated (training skip); mcporter spawn noise eliminated
 - Server lifecycle production-grade: stale-kill, standalone server, full build pipeline with asset sync
 - BLOCKER for GitHub sync: GITHUB_TOKEN must be restored by the user (only missing credential)
+
+---
+Task ID: 26
+Agent: Main Agent (Z.ai)
+Task: Restore GitHub push pipeline with user-provided PAT + clear 11 new security advisories + fix CI ratchet environment bug (first real run on GitHub)
+
+Work Log:
+- PUSH PIPELINE RESTORED: user provided a fresh PAT (repo+workflow scopes, login getleads-humain). Wired into .env (GITHUB_TOKEN + GH_PUSH_TOKEN) and ~/.git-credentials (mode 600) via scripts/git-push-now.sh. Pushed the full 359-commit queue (Tasks 23/24/25 + platform checkpoint syncs) to origin/main: 65307db..d8bde06. Post-push ancestry verified (origin/main == local HEAD, 0 ahead/behind). This unblocked everything queued since the container rollback.
+- 11 NEW ADVISORIES CLEARED (published upstream after Task 20's fix, detected on the 359-commit push): Dependabot opened 15 alerts total (7x next <=16.4.4, minimatch <=11.0.7, effect <=3.22.0, cross-spawn <7.1.1 critical, dompurify <3.5.0) against the stale lockfile the platform auto-committer had committed — local node_modules had drifted AHEAD of the lockfile (next 16.5.0 installed but lockfile still pinned 16.4.4). Fix: package.json floors next ^16.5.0 + eslint-config-next ^16.5.0, overrides minimatch ^11.0.7 / effect ^3.22.1; npm install + npm audit fix re-resolved the lockfile to next 16.5.0, minimatch 11.0.10, effect 3.22.6, cross-spawn 7.1.2, dompurify 3.5.1. npm audit = 0. All 15 Dependabot alerts AUTO-CLOSED after the push (verified via API: open=0).
+- CI RATCHET ENVIRONMENT BUG (found because these were the FIRST real runs of the Task-25 ratchet gates on GitHub — the 359 queued commits meant they had only ever been validated locally): CI failed twice with tsc 225 vs baseline 212 while local showed exactly 212. Reproduced exactly via git-archive sim (archive of the commit + node_modules, no local artifacts) -> 225. ROOT CAUSE: tsconfig's "**/*.ts" include covered mini-services/* (browser-service, gmaps-service — standalone services with their OWN package.json, gitignored node_modules): in CI's fresh checkout express/cors/puppeteer unresolvable -> 13x TS2307; plus 7 more baseline errors lived inside mini-services files; plus 1 local-only error in an untracked skills/ sandbox file. Local runs silently passed because mini-services' own node_modules existed on disk. FIX: tsconfig exclude += ["mini-services", "skills"] (root typecheck now scopes to the app only, standard monorepo practice; the app has zero imports from mini-services — verified), baseline tsc 212 -> 205 (locked-in improvement). Verified: git-archive sim = local = 205 exactly; lint 119 at baseline; build green (169/169).
+- ALL PIPELINES VERIFIED GREEN ON 30ca755 (final commit): CI (lint ratchet + tsc ratchet + build hard gate) SUCCESS; CodeQL SUCCESS; pages build/deployment SUCCESS; Agentic Evals SUCCESS on d8bde06 (correctly path-skipped on the two dep/CI commits); Dependabot 0 open; Secret Scanning 0 open; npm audit 0. Production server rebuilt + restarted on the final build, health 200, authenticated smoke test: GET /api/campaigns 200 (10 campaigns, historical E2E data intact), GET /api/campaigns/[id]/with-leads 200 (12 leads — the original Task-23 error path still clean).
+
+Stage Summary:
+- GitHub push pipeline fully operational again (PAT wired; git_sync job unblocked)
+- Security panels all zero: Dependabot 0, Secret Scanning 0, CodeQL green, npm audit 0
+- CI ratchet gates now proven in the REAL CI environment, not just locally — with an honest baseline (205) that matches fresh checkouts exactly
+- origin/main = 30ca755, all workflows green, platform E2E flows intact
