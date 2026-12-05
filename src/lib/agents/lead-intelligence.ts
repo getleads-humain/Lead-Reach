@@ -206,75 +206,116 @@ function clamp(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value));
 }
 
+/**
+ * Extract a marked JSON array block from notes.
+ *
+ * The block layout is:  <marker>\n[ ... ]\n
+ * We parse with bracket matching STARTING FROM THE MARKER so that any
+ * `]` appearing in free-text notes appended AFTER the block (e.g.
+ * "[Tier Upgrade — 1/2/2026]") can no longer corrupt the parse.
+ */
+function extractMarkedJsonArray(notes: string, marker: string): unknown[] | null {
+  const idx = notes.indexOf(marker);
+  if (idx === -1) return null;
+  const jsonStart = notes.indexOf('[', idx);
+  if (jsonStart === -1) return null;
+
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  for (let i = jsonStart; i < notes.length; i++) {
+    const ch = notes[i];
+    if (escaped) { escaped = false; continue; }
+    if (ch === '\\' && inString) { escaped = true; continue; }
+    if (ch === '"') { inString = !inString; continue; }
+    if (inString) continue;
+    if (ch === '[') depth++;
+    else if (ch === ']') {
+      depth--;
+      if (depth === 0) {
+        try {
+          const parsed = JSON.parse(notes.slice(jsonStart, i + 1));
+          return Array.isArray(parsed) ? parsed : null;
+        } catch {
+          return null;
+        }
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * Replace (or append) a marked JSON block in notes, PRESERVING all
+ * free text — including text written after a previous block.
+ */
+function replaceMarkedJsonArray(
+  notes: string | null | undefined,
+  marker: string,
+  array: unknown[],
+): string {
+  const base = (notes || '').trim();
+  const block = `${marker}\n${JSON.stringify(array)}`;
+  const markerIdx = base.indexOf(marker);
+  if (markerIdx === -1) {
+    return (base ? base + '\n\n' : '') + block;
+  }
+  // Replace exactly the marker + its JSON array (bracket-matched)
+  const jsonStart = base.indexOf('[', markerIdx);
+  if (jsonStart === -1) {
+    return base.slice(0, markerIdx).trim() + '\n\n' + block;
+  }
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  let jsonEnd = -1;
+  for (let i = jsonStart; i < base.length; i++) {
+    const ch = base[i];
+    if (escaped) { escaped = false; continue; }
+    if (ch === '\\' && inString) { escaped = true; continue; }
+    if (ch === '"') { inString = !inString; continue; }
+    if (inString) continue;
+    if (ch === '[') depth++;
+    else if (ch === ']') {
+      depth--;
+      if (depth === 0) { jsonEnd = i; break; }
+    }
+  }
+  if (jsonEnd === -1) {
+    return base.slice(0, markerIdx).trim() + '\n\n' + block;
+  }
+  const before = base.slice(0, markerIdx).replace(/\s+$/, '');
+  const after = base.slice(jsonEnd + 1).replace(/^\s+/, '');
+  const parts = [before, block, after].filter(p => p.length > 0);
+  return parts.join('\n\n');
+}
+
 /** Extract the behavioral events JSON from a lead's notes field */
 function parseEventsFromNotes(notes: string | null | undefined): BehavioralEvent[] {
   if (!notes) return [];
-  try {
-    // Look for a JSON block tagged with __lead_intelligence_events__
-    const marker = '__lead_intelligence_events__';
-    const idx = notes.indexOf(marker);
-    if (idx === -1) return [];
-    const jsonStart = notes.indexOf('[', idx);
-    const jsonEnd = notes.lastIndexOf(']');
-    if (jsonStart === -1 || jsonEnd === -1 || jsonEnd <= jsonStart) return [];
-    const slice = notes.slice(jsonStart, jsonEnd + 1);
-    const parsed = JSON.parse(slice);
-    return Array.isArray(parsed) ? parsed : [];
-  } catch {
-    return [];
-  }
+  const parsed = extractMarkedJsonArray(notes, '__lead_intelligence_events__');
+  return parsed ? (parsed as BehavioralEvent[]) : [];
 }
 
 /** Build the notes string with embedded events JSON */
 function buildNotesWithEvents(existingNotes: string | null | undefined, events: BehavioralEvent[]): string {
-  const marker = '__lead_intelligence_events__';
-  // Strip any existing embedded events block
-  let cleanNotes = (existingNotes || '').trim();
-  const markerIdx = cleanNotes.indexOf(marker);
-  if (markerIdx !== -1) {
-    cleanNotes = cleanNotes.slice(0, markerIdx).trim();
-  }
-
-  const eventsJson = JSON.stringify(events.slice(-500)); // keep last 500 events
-  const block = `\n\n${marker}\n${eventsJson}\n`;
-
-  return (cleanNotes + block).trim();
+  // Keep only non-dismissed events, capped (keep last 500)
+  const kept = events.filter(e => !(e as any).dismissedAt).slice(-500);
+  return replaceMarkedJsonArray(existingNotes, '__lead_intelligence_events__', kept);
 }
 
 /** Extract alerts JSON from a lead's notes */
 function parseAlertsFromNotes(notes: string | null | undefined): IntelligenceAlert[] {
   if (!notes) return [];
-  try {
-    const marker = '__lead_intelligence_alerts__';
-    const idx = notes.indexOf(marker);
-    if (idx === -1) return [];
-    const jsonStart = notes.indexOf('[', idx);
-    const jsonEnd = notes.lastIndexOf(']');
-    if (jsonStart === -1 || jsonEnd === -1 || jsonEnd <= jsonStart) return [];
-    const slice = notes.slice(jsonStart, jsonEnd + 1);
-    const parsed = JSON.parse(slice);
-    return Array.isArray(parsed) ? parsed : [];
-  } catch {
-    return [];
-  }
+  const parsed = extractMarkedJsonArray(notes, '__lead_intelligence_alerts__');
+  return parsed ? (parsed as IntelligenceAlert[]) : [];
 }
 
 /** Build the notes string with embedded alerts JSON */
 function buildNotesWithAlerts(existingNotes: string | null | undefined, alerts: IntelligenceAlert[]): string {
-  const marker = '__lead_intelligence_alerts__';
-  // Strip existing alerts block
-  let cleanNotes = (existingNotes || '').trim();
-  const markerIdx = cleanNotes.indexOf(marker);
-  if (markerIdx !== -1) {
-    cleanNotes = cleanNotes.slice(0, markerIdx).trim();
-  }
-
-  // Keep only non-dismissed alerts (no `dismissedAt` field)
-  const activeAlerts = alerts.filter(a => !(a as any).dismissedAt);
-  const alertsJson = JSON.stringify(activeAlerts.slice(-100)); // keep last 100
-  const block = `\n\n${marker}\n${alertsJson}\n`;
-
-  return (cleanNotes + block).trim();
+  // Keep only non-dismissed alerts (no `dismissedAt` field), capped (keep last 100)
+  const activeAlerts = alerts.filter(a => !(a as any).dismissedAt).slice(-100);
+  return replaceMarkedJsonArray(existingNotes, '__lead_intelligence_alerts__', activeAlerts);
 }
 
 /** Event type → human-readable label */
