@@ -17,13 +17,7 @@ import { execFile } from 'child_process';
 import { promisify } from 'util';
 import { proxyRotator, USE_PROXY_ROTATION } from '@/lib/proxy-rotator';
 import { waitForRateLimit, releaseRateLimit, getSDK } from '@/lib/llm'; // Unified rate limiter + SDK with JWT auth
-import {
-  directDuckDuckGoSearch,
-  searchWeb,
-  directDuckDuckGoSiteSearch,
-  directWebRead,
-  type SearchResult as DirectSearchResult,
-} from '@/lib/direct-search';
+import { searchWeb, directWebRead } from '@/lib/direct-search';
 import { fetchIPv4 } from '@/lib/network-helpers';
 import { isExaConfigured } from '@/lib/env';
 import { exaClient } from '@/lib/exa-sdk';
