@@ -30,7 +30,9 @@ import {
   clampScore,
   computeDataCompleteness,
   compositeScore,
+  emptyFieldsOf,
   getTierForScore,
+  mergeDimensionScores,
   nextStage,
   sanitizeEnrichmentPayload,
   tierIndex,
@@ -83,6 +85,13 @@ async function researchCompany(lead: Record<string, unknown>): Promise<{ text: s
     `${lead.companyName} ${lead.industry || ''} company revenue employees headquarters`.trim(),
     `${lead.companyName} CEO founder leadership team email contact linkedin`.trim(),
   ];
+  // Targeted third query — address/tech-stack gaps need different search
+  // terms than leadership/contact queries to surface at all.
+  const hasAddressOrTechGap = ['hqAddress', 'postalCode', 'techStack', 'legalName', 'supportEmail']
+    .some(f => !lead[f] || /^(null|none|n\/a|unknown|-)$/i.test(String(lead[f]).trim()));
+  if (hasAddressOrTechGap) {
+    queries.push(`${lead.companyName} office address ${lead.city || lead.country || ''} technology stack`.trim());
+  }
   const chunks: string[] = [];
   let sources = 0;
 
@@ -120,14 +129,21 @@ async function fillMissingFields(
   lead: Record<string, unknown>,
   webData: string,
   focus: 'all' | 'contacts',
-): Promise<{ fieldsFilled: string[]; updatedLead: Record<string, unknown> }> {
+): Promise<{ fieldsFilled: string[]; fieldsAttempted: string[]; updatedLead: Record<string, unknown> }> {
   const allowed = focus === 'contacts' ? CONTACT_FIELDS : FILLABLE_FIELDS;
-  const emptyFields = allowed.filter(f => !lead[f]);
+  // isEffectivelyEmpty-aware (literal 'null'/'n/a' strings from older LLM
+  // passes stay fillable instead of permanently blocking the field)
+  const emptyFields = emptyFieldsOf(lead, allowed);
 
-  if (emptyFields.length === 0) return { fieldsFilled: [], updatedLead: lead };
+  if (emptyFields.length === 0) return { fieldsFilled: [], fieldsAttempted: [], updatedLead: lead };
 
   const enriched = await callLLMForJSON<Record<string, unknown>>(
-    `You are a B2B data enrichment specialist for a lead generation platform. Fill in the missing fields for this company using the provided web research data and your knowledge. Return ONLY a valid JSON object with the field names as keys. Use null for fields you absolutely cannot determine — do NOT invent data. Prioritize contact information, decision-maker names, and firmographic details.`,
+    `You are a B2B data enrichment specialist for a lead generation platform. Fill in the missing fields for this company using the provided web research data and your knowledge. Return ONLY a valid JSON object with the field names as keys. Use null for fields you absolutely cannot determine — do NOT invent data. Prioritize contact information, decision-maker names, and firmographic details.
+
+ENTITY-CONSISTENCY RULES (critical):
+- The target entity is the SPECIFIC business "${lead.companyName}" located in ${lead.city || 'its listed city'}, ${lead.country || 'its listed country'} — NOT its global parent or sibling entities.
+- Location fields (hqAddress, city, stateProvince, postalCode) must describe THIS entity's office in the ${lead.city || 'listed city'} region. A global parent's headquarters address is WRONG for this lead — use null instead.
+- Emails/phones must belong to this entity, not the global parent, unless the entity genuinely uses the parent domain.`,
     `COMPANY: ${lead.companyName}
 CURRENT DATA:
 ${allowed.filter(f => lead[f]).map(f => `${f}: ${lead[f]}`).join('\n')}
@@ -138,24 +154,24 @@ ${webData || 'No web data available — use your training knowledge'}
 MISSING FIELDS TO FILL:
 ${emptyFields.join(', ')}
 
-IMPORTANT: For contact information, prioritize finding C-level executives (CEO, CTO, VP Sales, VP Marketing) and their emails. Include LinkedIn URLs when possible.
+IMPORTANT: For contact information, prioritize finding C-level executives (CEO, CTO, VP Sales, VP Marketing) and their emails. Include LinkedIn URLs when possible. Use null when the research does not clearly confirm a value for THIS specific entity.
 
 Return a JSON object with ONLY these missing fields as keys.`,
     { temperature: 0.2, maxTokens: 3000, model: MODEL_PRIMARY, thinkingBudget: 'standard' },
   );
 
-  if (!enriched) return { fieldsFilled: [], updatedLead: lead };
+  if (!enriched) return { fieldsFilled: [], fieldsAttempted: emptyFields, updatedLead: lead };
 
   // Whitelist guard: only empty + allowed columns ever reach Prisma
   const payload = sanitizeEnrichmentPayload(lead, enriched, allowed);
-  if (Object.keys(payload).length === 0) return { fieldsFilled: [], updatedLead: lead };
+  if (Object.keys(payload).length === 0) return { fieldsFilled: [], fieldsAttempted: emptyFields, updatedLead: lead };
 
   const updatedLead = (await db.lead.update({
     where: { id: leadId },
     data: { ...payload, enrichedAt: new Date() },
   })) as unknown as Record<string, unknown>;
 
-  return { fieldsFilled: Object.keys(payload), updatedLead };
+  return { fieldsFilled: Object.keys(payload), fieldsAttempted: emptyFields, updatedLead };
 }
 
 // ============================================================
@@ -229,8 +245,10 @@ export async function POST(
         step1.fieldsUpdated = fill1.fieldsFilled;
         step1.result = fill1.fieldsFilled.length > 0
           ? `Researched ${sources} sources — filled ${fill1.fieldsFilled.length} fields: ${fill1.fieldsFilled.join(', ')}`
+          : fill1.fieldsAttempted.length > 0
+          ? `Researched ${sources} sources — could not verify ${fill1.fieldsAttempted.length} remaining field(s) (${fill1.fieldsAttempted.slice(0, 5).join(', ')}${fill1.fieldsAttempted.length > 5 ? ', …' : ''}); personal emails and direct lines are rarely public`
           : `Researched ${sources} sources — all trackable fields already filled`;
-        step1.data = { sources };
+        step1.data = { sources, fieldsAttempted: fill1.fieldsAttempted };
         trackStep(step1);
 
         // ─── PHASE 2: BANT Analysis (persisted) ─────────────────────
@@ -306,7 +324,7 @@ Return JSON: budget, authority, need, timeline (each {score, evidence, gap}), ov
             strategicScore: number;
             scoreRationale: string;
           }>(
-            `You are a B2B lead scoring expert. Score this lead across 4 dimensions on a 0-100 scale based STRICTLY on the data available. Do not inflate — a lead with weak signals scores low. Return ONLY valid JSON.`,
+            `You are a B2B lead scoring expert. Score this lead across 4 dimensions on a 0-100 scale based STRICTLY on the data available. Do not inflate — a lead with weak signals scores low. IMPORTANT: the lead already carries dimension scores from earlier research passes (listed as CURRENT SCORES). Treat those as the floor — score HIGHER only when you find new positive evidence, and never below the current value without concrete negative evidence. Return ONLY valid JSON.`,
             `Company: ${updatedLead.companyName}
 Industry: ${updatedLead.industry || 'Unknown'}
 City: ${updatedLead.city || 'Unknown'}, Country: ${updatedLead.country || 'Unknown'}
@@ -322,15 +340,34 @@ LinkedIn: ${updatedLead.linkedinUrl || 'Unknown'}
 Tech Stack: ${updatedLead.techStack || 'Unknown'}
 BANT summary: ${updatedLead.bantSummary || 'Not analyzed'}
 
+CURRENT SCORES (floor — do not score below without cited negative evidence):
+firmographicScore: ${updatedLead.firmographicScore ?? 'not scored'}
+intentScore: ${updatedLead.intentScore ?? 'not scored'}
+reachabilityScore: ${updatedLead.reachabilityScore ?? 'not scored'}
+strategicScore: ${updatedLead.strategicScore ?? 'not scored'}
+
 Return JSON with: firmographicScore, intentScore, reachabilityScore, strategicScore (each 0-100), scoreRationale.`,
             { temperature: 0.2, maxTokens: 1500, model: MODEL_PRIMARY, thinkingBudget: 'standard' },
           );
 
           if (scoring) {
-            const firmographicScore = clampScore(scoring.firmographicScore);
-            const intentScore = clampScore(scoring.intentScore);
-            const reachabilityScore = clampScore(scoring.reachabilityScore);
-            const strategicScore = clampScore(scoring.strategicScore);
+            // MONOTONIC MERGE — a rescoring pass may RAISE a dimension (new
+            // positive evidence) but never LOWER one. Before this guard, the
+            // LLM saw "Unknown" contact fields and scored intent 85 → 30,
+            // tanking the composite 90 → 66 in a single run.
+            const merged = mergeDimensionScores(
+              {
+                firmographicScore: updatedLead.firmographicScore as number | null,
+                intentScore: updatedLead.intentScore as number | null,
+                reachabilityScore: updatedLead.reachabilityScore as number | null,
+                strategicScore: updatedLead.strategicScore as number | null,
+              },
+              scoring,
+            );
+            const firmographicScore = merged.firmographicScore;
+            const intentScore = merged.intentScore;
+            const reachabilityScore = merged.reachabilityScore;
+            const strategicScore = merged.strategicScore;
             // dataCompleteness is DETERMINISTIC — never LLM-guessed
             const dataCompleteness = computeDataCompleteness(updatedLead);
 

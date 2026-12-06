@@ -91,6 +91,7 @@ import type { LeadTier, LeadStage } from '@/lib/types';
 import { TIER_COLORS, STAGE_LABELS, STAGE_COLORS } from '@/lib/types';
 import { safeFetchJSON, cn } from '@/lib/utils';
 import { useAIOneShot, useAIChat } from '@/hooks/use-ai-chat';
+import ReactMarkdown from 'react-markdown';
 
 
 // ============================================================
@@ -114,6 +115,7 @@ interface Lead {
   keyContactName: string | null;
   keyContactTitle: string | null;
   keyContactEmail: string | null;
+  linkedinPersonUrl: string | null;
   ceoName: string | null;
   ceoEmail: string | null;
   linkedinUrl: string | null;
@@ -348,6 +350,81 @@ function classifyAction(title: string, description: string): ActionType {
   }
 
   return 'custom';
+}
+
+// ============================================================
+// Helper: human-readable summaries for enrichment task results
+// (previously the panel dumped raw JSON — {"lead":{"id":...}} — for
+// every completed task)
+// ============================================================
+
+function formatTaskResult(taskId: string, result: unknown): string {
+  if (result === null || result === undefined) return '';
+  if (typeof result === 'string') return result;
+  const r = result as Record<string, any>;
+  try {
+    switch (taskId) {
+      case 'bant': {
+        const b = r?.result || r;
+        const bits = [
+          b.inferredBudget && `Budget: ${b.inferredBudget}`,
+          b.inferredAuthority && `Authority: ${b.inferredAuthority}`,
+          b.inferredTimeline && `Timeline: ${b.inferredTimeline}`,
+        ].filter(Boolean);
+        const need = b.inferredNeed ? ` Need: ${String(b.inferredNeed).slice(0, 120)}` : '';
+        return `${bits.join(' · ') || 'BANT analysis complete'}.${need}${r?.persisted ? ' (saved to lead)' : ''}`;
+      }
+      case 'web_enrich': {
+        if (r.summary) return String(r.summary);
+        const fields: string[] = r.fieldsEnriched || [];
+        return fields.length > 0
+          ? `Filled ${fields.length} field${fields.length === 1 ? '' : 's'}: ${fields.join(', ')}`
+          : 'No new verifiable fields found — remaining gaps are rarely public (personal emails, direct lines).';
+      }
+      case 'ai_score': {
+        const s = r?.scoring || r;
+        const dims = s?.dimensions || {};
+        const dimLine = Object.entries(dims)
+          .map(([k, v]: [string, any]) => `${k.replace(/Score$/, '')} ${v?.score ?? '?'}`)
+          .join(' · ');
+        return `Scored ${s?.overallScore ?? '?'}/100 (${s?.tier ?? '?'}${s?.confidence ? `, ${Math.round(s.confidence * 100)}% confidence` : ''})${dimLine ? ` — ${dimLine}` : ''}`;
+      }
+      case 'next_action': {
+        const a = r?.result || r;
+        if (typeof a === 'string') return a.slice(0, 300);
+        return `${a.action || 'Next action'}${a.channel ? ` via ${a.channel}` : ''}${a.timing ? ` (${a.timing})` : ''}: ${String(a.message || '').slice(0, 200)}`;
+      }
+      case 'predict_conversion': {
+        const p = r?.prediction || r;
+        const prob = typeof p.conversionProbability === 'number'
+          ? `${Math.round(p.conversionProbability * 100)}%`
+          : (p.conversionProbability ?? 'N/A');
+        return `Conversion probability: ${prob}${p.estimatedDealSize ? ` · Est. deal: $${p.estimatedDealSize}` : ''}${p.estimatedCloseDate ? ` · Est. close: ${p.estimatedCloseDate}` : ''}`;
+      }
+      case 'predict_deal': {
+        const d = r?.dealSize ?? r?.prediction?.estimatedDealSize;
+        return d ? `Estimated deal size: $${d}` : 'Deal size estimation complete.';
+      }
+      case 'behavioral_profile': {
+        const p = r?.profile || r;
+        return `Engagement: ${p.engagementLevel || 'unknown'} · ${p.totalEvents ?? 0} tracked events${Array.isArray(p.topInterests) && p.topInterests.length > 0 ? ` · Interests: ${p.topInterests.slice(0, 3).join(', ')}` : ''}`;
+      }
+      case 'generate_alerts': {
+        const alerts: Array<{ title?: string; severity?: string }> = r?.alerts || [];
+        if (alerts.length === 0) return 'No alerts — no risk signals detected.';
+        return `${alerts.length} alert${alerts.length === 1 ? '' : 's'}: ${alerts.slice(0, 3).map(a => `${a.severity ? `[${a.severity}] ` : ''}${a.title || ''}`).join(' · ')}`;
+      }
+      case 'research_company': {
+        const text = r?.result || '';
+        return typeof text === 'string' ? text.replace(/^#\s*/gm, '').slice(0, 300) : 'Research complete.';
+      }
+      default: {
+        return JSON.stringify(result).slice(0, 200);
+      }
+    }
+  } catch {
+    return JSON.stringify(result).slice(0, 200);
+  }
 }
 
 // ============================================================
@@ -1257,7 +1334,7 @@ ${agentInput.trim()}`;
           break;
         }
         case 'contacts': {
-          const res = await safeFetchJSON<{ lead: Lead; fieldsEnriched: string[] }>(
+          const res = await safeFetchJSON<{ lead: Lead; fieldsEnriched: string[]; fieldsAttempted?: string[]; summary?: string }>(
             '/api/leads/enrich',
             {
               method: 'POST',
@@ -1267,10 +1344,17 @@ ${agentInput.trim()}`;
           );
           if (res.lead) { applyLeadUpdate(res.lead); loadLeads(); }
           const contactFields = (res.fieldsEnriched || []).filter(f =>
-            ['ceoName', 'ceoEmail', 'keyContactName', 'keyContactTitle', 'keyContactEmail', 'phoneMain', 'generalEmail', 'linkedinUrl'].includes(f));
-          summary = contactFields.length > 0
-            ? `Done — decision-maker research filled ${contactFields.length} contact field(s):\n${contactFields.map(f => `• ${f}`).join('\n')}\n\n${res.lead?.keyContactName ? `Key contact: ${res.lead.keyContactName}${res.lead.keyContactTitle ? ` (${res.lead.keyContactTitle})` : ''}` : 'Contact details are in the Overview tab.'}`
-            : 'No new verifiable contact data found — the lead already has all contact fields filled, or nothing new could be confirmed. Try "Enrich this lead" for a broader research pass.';
+            ['ceoName', 'ceoEmail', 'keyContactName', 'keyContactTitle', 'keyContactEmail', 'phoneMain', 'generalEmail', 'linkedinUrl', 'linkedinPersonUrl'].includes(f));
+          if (contactFields.length > 0) {
+            summary = `Done — decision-maker research filled ${contactFields.length} contact field(s):\n${contactFields.map(f => `• ${f}`).join('\n')}\n\n${res.lead?.keyContactName ? `Key contact: ${res.lead.keyContactName}${res.lead.keyContactTitle ? ` (${res.lead.keyContactTitle})` : ''}` : 'Contact details are in the Overview tab.'}`;
+          } else {
+            // Honest differentiation: which fields are still empty vs all filled
+            const l = res.lead || selectedLead;
+            const stillMissing = ['keyContactEmail', 'ceoEmail', 'phoneMain', 'generalEmail', 'linkedinPersonUrl'].filter(f => !l[f as keyof Lead]);
+            summary = stillMissing.length > 0
+              ? `Research ran, but ${stillMissing.length} contact field(s) could not be verified from public sources: ${stillMissing.join(', ')}.\n\nPersonal emails and direct phone lines are rarely published — the enrichment pipeline will not guess them. Options that do work: reach out via the company channels on the Overview tab, or connect on LinkedIn first and request contact details.`
+              : 'Done — all trackable contact fields for this lead are already filled. Check the Overview tab.';
+          }
           break;
         }
         case 'score': {
@@ -2209,7 +2293,7 @@ ${agentInput.trim()}`;
                     </div>
 
                     {/* BANT Qualification (persisted by BANT task / Live Enrich P2) */}
-                    {(selectedLead.bantBudget || selectedLead.bantSummary) && (
+                    {(selectedLead.bantBudget || selectedLead.bantSummary) ? (
                       <div>
                         <h4 className="text-sm font-semibold mb-2 flex items-center gap-2 text-foreground/90">
                           <Shield className="h-4 w-4 text-violet-400" /> BANT Qualification
@@ -2220,6 +2304,15 @@ ${agentInput.trim()}`;
                           {selectedLead.bantNeed && <div className="flex justify-between gap-3"><span className="text-muted-foreground shrink-0">Need</span><span className="text-foreground/80 text-right">{selectedLead.bantNeed}</span></div>}
                           {selectedLead.bantTimeline && <div className="flex justify-between gap-3"><span className="text-muted-foreground shrink-0">Timeline</span><span className="text-foreground/80 text-right">{selectedLead.bantTimeline}</span></div>}
                           {selectedLead.bantSummary && <div className="pt-1.5 border-t border-violet-500/10 text-[11px] text-foreground/70 leading-relaxed">{selectedLead.bantSummary}</div>}
+                        </div>
+                      </div>
+                    ) : (
+                      <div>
+                        <h4 className="text-sm font-semibold mb-2 flex items-center gap-2 text-foreground/90">
+                          <Shield className="h-4 w-4 text-muted-foreground/60" /> BANT Qualification
+                        </h4>
+                        <div className="rounded-lg border border-dashed border-border/25 bg-secondary/5 p-3 text-[11px] text-muted-foreground leading-relaxed">
+                          Not analyzed yet — run the <span className="text-violet-400 font-medium">BANT Enrichment</span> task in the Enrich tab (or the Live Enrich pipeline) to infer Budget, Authority, Need and Timeline signals for this lead.
                         </div>
                       </div>
                     )}
@@ -2260,12 +2353,23 @@ ${agentInput.trim()}`;
                               <div className="flex h-8 w-8 items-center justify-center rounded-full bg-gradient-to-br from-blue-500/20 to-cyan-500/20 text-blue-400 text-xs font-bold ring-1 ring-blue-500/20">
                                 {selectedLead.keyContactName.charAt(0)}
                               </div>
-                              <div>
+                              <div className="flex-1 min-w-0">
                                 <div className="font-medium text-sm text-foreground/90">{selectedLead.keyContactName}</div>
                                 <div className="text-xs text-muted-foreground">
                                   {selectedLead.keyContactTitle || 'Key Contact'}{selectedLead.keyContactEmail ? ` · ${selectedLead.keyContactEmail}` : ''}
                                 </div>
                               </div>
+                              {selectedLead.linkedinPersonUrl && (
+                                <a
+                                  href={selectedLead.linkedinPersonUrl}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="shrink-0 inline-flex items-center gap-1 px-2 py-1 rounded text-[10px] text-blue-400 bg-blue-500/10 border border-blue-500/15 hover:bg-blue-500/20 transition-colors"
+                                  title="Open LinkedIn profile"
+                                >
+                                  <span className="font-bold text-[11px]">in</span> Profile
+                                </a>
+                              )}
                             </div>
                           )}
                         </div>
@@ -2522,10 +2626,7 @@ ${agentInput.trim()}`;
                                 {/* Show result preview if completed */}
                                 {isDone && !!task.result && (
                                   <div className="mt-2 p-2.5 rounded-lg bg-secondary/15 border border-border/10 text-[11px] text-foreground/70 leading-relaxed max-h-28 overflow-y-auto">
-                                    {typeof task.result === 'string'
-                                      ? task.result.slice(0, 300)
-                                      : JSON.stringify(task.result, null, 0).slice(0, 300)}
-                                    {(typeof task.result === 'string' ? task.result.length : JSON.stringify(task.result).length) > 300 && '...'}
+                                    {formatTaskResult(task.id, task.result)}
                                   </div>
                                 )}
 
@@ -2709,8 +2810,13 @@ ${agentInput.trim()}`;
                       {liveEnrichResult?.pipelineHealth && (
                         <div className="grid grid-cols-3 gap-2 mt-3">
                           <div className="rounded-lg bg-secondary/15 p-2 text-center">
-                            <div className="text-lg font-bold text-emerald-400">+{liveEnrichResult.pipelineHealth.scoreImprovement}</div>
-                            <div className="text-[9px] text-muted-foreground">Score Boost</div>
+                            <div className={cn(
+                              'text-lg font-bold',
+                              (liveEnrichResult.pipelineHealth.scoreImprovement || 0) >= 0 ? 'text-emerald-400' : 'text-amber-400',
+                            )}>
+                              {(liveEnrichResult.pipelineHealth.scoreImprovement || 0) >= 0 ? '+' : ''}{liveEnrichResult.pipelineHealth.scoreImprovement || 0}
+                            </div>
+                            <div className="text-[9px] text-muted-foreground">Score Change</div>
                           </div>
                           <div className="rounded-lg bg-secondary/15 p-2 text-center">
                             <div className="text-lg font-bold text-blue-400">{liveEnrichResult.pipelineHealth.fieldsEnriched}</div>
@@ -2807,9 +2913,16 @@ ${agentInput.trim()}`;
                                   )}
                                   {step.scoreImpact && step.scoreImpact.after !== step.scoreImpact.before && (
                                     <div className="mt-1.5 flex items-center gap-1.5">
-                                      <TrendingUp className="h-3 w-3 text-emerald-400" />
-                                      <span className="text-[10px] text-emerald-400 font-medium">
-                                        {step.scoreImpact.before} → {step.scoreImpact.after} (+{step.scoreImpact.after - step.scoreImpact.before})
+                                      {(step.scoreImpact.after - step.scoreImpact.before) >= 0 ? (
+                                        <TrendingUp className="h-3 w-3 text-emerald-400" />
+                                      ) : (
+                                        <TrendingUp className="h-3 w-3 text-amber-400 rotate-180" />
+                                      )}
+                                      <span className={cn(
+                                        'text-[10px] font-medium',
+                                        (step.scoreImpact.after - step.scoreImpact.before) >= 0 ? 'text-emerald-400' : 'text-amber-400',
+                                      )}>
+                                        {step.scoreImpact.before} → {step.scoreImpact.after} ({(step.scoreImpact.after - step.scoreImpact.before) >= 0 ? '+' : ''}{step.scoreImpact.after - step.scoreImpact.before})
                                       </span>
                                     </div>
                                   )}
@@ -2825,12 +2938,20 @@ ${agentInput.trim()}`;
                     {(() => {
                       const tierUpgrade = liveEnrichResult?.tierUpgrade;
                       if (!tierUpgrade) return null;
+                      // Direction-aware outcome (a downgrade used to render as
+                      // "Tier Upgraded!" with a green arrow)
+                      const tierRank = (t: string) => ['unqualified', 'cold', 'warm', 'hot', 'super_hot'].indexOf(t);
+                      const direction = tierRank(tierUpgrade.newTier) - tierRank(tierUpgrade.previousTier);
+                      const upgraded = direction > 0;
+                      const downgraded = direction < 0;
                       return (
                       <div className={cn(
                         'rounded-xl border p-4',
                         tierUpgrade.newTier === 'super_hot'
                           ? 'border-orange-500/25 bg-gradient-to-br from-orange-500/8 via-card to-red-500/5'
-                          : tierUpgrade.previousTier !== tierUpgrade.newTier
+                          : downgraded
+                          ? 'border-amber-500/25 bg-amber-500/5'
+                          : upgraded
                           ? 'border-emerald-500/20 bg-emerald-500/5'
                           : 'border-border/20 bg-secondary/5'
                       )}>
@@ -2838,6 +2959,10 @@ ${agentInput.trim()}`;
                           {tierUpgrade.newTier === 'super_hot' ? (
                             <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-gradient-to-br from-orange-500/20 to-red-500/20 ring-1 ring-orange-500/25">
                               <Zap className="h-5 w-5 text-orange-400" />
+                            </div>
+                          ) : downgraded ? (
+                            <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-amber-500/15 ring-1 ring-amber-500/20">
+                              <AlertCircle className="h-5 w-5 text-amber-400" />
                             </div>
                           ) : (
                             <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-emerald-500/15 ring-1 ring-emerald-500/20">
@@ -2848,7 +2973,9 @@ ${agentInput.trim()}`;
                             <h4 className="text-sm font-semibold text-foreground/90">
                               {tierUpgrade.newTier === 'super_hot'
                                 ? 'Super Hot Achieved!'
-                                : tierUpgrade.previousTier !== tierUpgrade.newTier
+                                : downgraded
+                                ? 'Tier Reviewed'
+                                : upgraded
                                 ? 'Tier Upgraded!'
                                 : 'Tier Analysis Complete'}
                             </h4>
@@ -3095,7 +3222,32 @@ ${agentInput.trim()}`;
                               ? 'bg-blue-500/10 text-foreground/90 border border-blue-500/15'
                               : 'bg-secondary/20 text-foreground/80 border border-border/15'
                           )}>
-                            <div className="whitespace-pre-wrap">{msg.content}</div>
+                            {/* Assistant replies are markdown (LLM headers/bullets)
+                                — render properly instead of raw #/** symbols */}
+                            {msg.role === 'assistant' ? (
+                              <div className="agent-markdown">
+                                <ReactMarkdown
+                                  components={{
+                                    h1: ({ children }) => <div className="text-[12px] font-bold text-foreground/90 mt-2 mb-1">{children}</div>,
+                                    h2: ({ children }) => <div className="text-[12px] font-bold text-foreground/90 mt-2 mb-1">{children}</div>,
+                                    h3: ({ children }) => <div className="text-[11.5px] font-semibold text-foreground/85 mt-1.5 mb-0.5">{children}</div>,
+                                    p: ({ children }) => <p className="mb-1.5 last:mb-0">{children}</p>,
+                                    ul: ({ children }) => <ul className="list-disc pl-4 mb-1.5 space-y-0.5">{children}</ul>,
+                                    ol: ({ children }) => <ol className="list-decimal pl-4 mb-1.5 space-y-0.5">{children}</ol>,
+                                    li: ({ children }) => <li className="marker:text-muted-foreground/60">{children}</li>,
+                                    strong: ({ children }) => <strong className="font-semibold text-foreground/90">{children}</strong>,
+                                    a: ({ href, children }) => (
+                                      <a href={href} target="_blank" rel="noopener noreferrer" className="text-blue-400 underline underline-offset-2">{children}</a>
+                                    ),
+                                    code: ({ children }) => <code className="px-1 py-0.5 rounded bg-secondary/40 text-[11px]">{children}</code>,
+                                  }}
+                                >
+                                  {msg.content}
+                                </ReactMarkdown>
+                              </div>
+                            ) : (
+                              <div className="whitespace-pre-wrap">{msg.content}</div>
+                            )}
                             <div className="text-[9px] text-muted-foreground/50 mt-1.5">
                               {new Date(msg.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
                             </div>

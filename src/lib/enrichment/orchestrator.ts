@@ -26,8 +26,19 @@
 
 import { db } from '@/lib/db';
 import { callLLMForJSON, MODEL_PRIMARY } from '@/lib/llm';
+import { exaSearch, webRead } from '@/lib/agent-reach-bridge';
 import { cacheCapabilityResult, getCapabilityResult, invalidateLeadCache } from './cache';
-import { generateCompanyIntelligence, inferIndustryFromName, INDUSTRY_DEAL_SIZES, INDUSTRY_TECH_STACKS } from './company-intel';
+import { generateCompanyIntelligence, inferIndustryFromName, INDUSTRY_DEAL_SIZES, INDUSTRY_TECH_STACKS, type CompanyIntelligence } from './company-intel';
+import {
+  FILLABLE_FIELDS,
+  sanitizeEnrichmentPayload,
+  refreshDerivedScores,
+  nextStage,
+  clampScore,
+  compositeScore,
+  mergeDimensionScores,
+  getTierForScore,
+} from '@/lib/leads/scoring';
 
 // ============================================================
 // Types
@@ -118,7 +129,7 @@ export async function processBANT(leadId: string): Promise<EnrichmentStepResult>
     let result = heuristicResult;
 
     try {
-      const systemPrompt = `You are a senior B2B sales intelligence analyst specializing in BANT qualification. Analyze the given lead and produce detailed BANT attributes with specific evidence. Be SPECIFIC — reference the company name, industry, and any available data. Never return "unknown" — always infer from context. Return ONLY valid JSON.`;
+      const systemPrompt = `You are a senior B2B sales intelligence analyst specializing in BANT qualification. Analyze the given lead and produce BANT attributes grounded in the data provided. Be SPECIFIC — reference the company name, industry, and any available data. Where evidence is thin, say so in the evidence field and lower the confidence — do not fabricate specifics. Return ONLY valid JSON.`;
 
       const userPrompt = `Analyze this lead's BANT attributes:
 
@@ -143,7 +154,7 @@ Return JSON:
     "need": { "level": "low|medium|high", "evidence": "1-2 sentences", "confidence": 0.0-1.0, "painPoint": "primary pain point hypothesis", "urgency": "why they might need this now" },
     "timeline": { "level": "immediate|quarter|6months|exploratory", "evidence": "1-2 sentences", "confidence": 0.0-1.0, "triggerEvent": "what might accelerate their timeline" }
   },
-  "inferredFields": { "field": "value" for any null fields you can infer },
+  "inferredFields": { "field": "value" for any null fields you can DETERMINE from the provided data (use only field names from the allowed list; omit fields you cannot determine) },
   "talkingPoints": ["3-5 specific conversation hooks referencing THIS company"],
   "suggestedApproach": "2-3 sentence recommended outreach approach mentioning ${lead.companyName}",
   "riskFactors": ["2-3 specific risks"],
@@ -188,17 +199,24 @@ Return JSON:
       console.warn('[orchestrator] BANT LLM failed, using rich heuristic:', llmErr);
     }
 
-    // Persist inferred fields
+    // Persist inferred fields — WHITELISTED through the canonical guard:
+    // only currently-empty FILLABLE_FIELDS columns ever reach Prisma, and
+    // the location-consistency check drops wrong-entity answers. (Raw
+    // LLM keys previously reached db.lead.update directly — any invented
+    // key crashed the update with a Prisma "Unknown argument" error.)
     const fieldsUpdated: string[] = [];
     const updateData: Record<string, unknown> = { enrichedAt: new Date() };
     if (lead.stage === 'new') updateData.stage = 'enriched';
 
-    if (result.inferredFields) {
-      for (const [key, value] of Object.entries(result.inferredFields)) {
-        if (value !== null && value !== undefined && value !== '' && !(lead as Record<string, unknown>)[key]) {
-          updateData[key] = value;
-          fieldsUpdated.push(key);
-        }
+    if (result.inferredFields && typeof result.inferredFields === 'object') {
+      const payload = sanitizeEnrichmentPayload(
+        lead as unknown as Record<string, unknown>,
+        result.inferredFields as Record<string, unknown>,
+        FILLABLE_FIELDS,
+      );
+      for (const [key, value] of Object.entries(payload)) {
+        updateData[key] = value;
+        fieldsUpdated.push(key);
       }
     }
 
@@ -230,52 +248,50 @@ export async function processWebEnrich(leadId: string): Promise<EnrichmentStepRe
     const lead = await db.lead.findUnique({ where: { id: leadId } });
     if (!lead) return { capability: 'web_enrich', status: 'failed', result: null, durationMs: Date.now() - start };
 
-    // Find empty fields
-    const fillableFields = [
-      'industry', 'subIndustry', 'website', 'hqAddress', 'city', 'stateProvince',
-      'country', 'phoneMain', 'generalEmail', 'ceoName', 'keyContactName',
-      'keyContactTitle', 'employeeCount', 'revenueEstimate', 'foundingYear',
-      'ownershipType', 'linkedinUrl', 'techStack', 'sicCode', 'naicsCode',
-    ];
+    const leadRecord = lead as unknown as Record<string, unknown>;
 
-    const emptyFields = fillableFields.filter(field => !(lead as Record<string, unknown>)[field]);
+    // Canonical fillable set (kept in sync with /api/leads/enrich — the
+    // orchestrator previously carried its own divergent list, so fields
+    // like supportEmail/legalName were never even attempted here).
+    const emptyFields = FILLABLE_FIELDS.filter(f =>
+      leadRecord[f] === null || leadRecord[f] === undefined || leadRecord[f] === '' ||
+      /^(null|none|n\/a|nan|unknown|not available|not found|-)$/i.test(String(leadRecord[f]).trim()),
+    );
 
-    // Gather web data via z-ai-web-dev-sdk
+    // ── Web research (Exa search → page read best-effort) ──────────
     let webData = '';
     let webDataFound = false;
     try {
-      const zai = await (await import('z-ai-web-dev-sdk')).default.create();
       const searchQuery = `${lead.companyName} ${lead.industry || ''} company information revenue employees contact`;
-      const searchResults = await zai.functions.invoke('web_search', {
-        query: searchQuery.slice(0, 200),
-        num: 5,
-      });
-
-      if (Array.isArray(searchResults) && searchResults.length > 0) {
-        webData = searchResults
-          .slice(0, 4)
-          .map((r: { name?: string; snippet?: string }) => `${r.name || ''}: ${r.snippet || ''}`)
-          .join('\n');
+      const searchResult = await exaSearch(searchQuery.slice(0, 200), 5);
+      if (searchResult.success && searchResult.data.length > 0) {
+        webData = searchResult.data.map(r => `${r.title}: ${r.snippet}`).join('\n');
         webDataFound = true;
       }
 
-      // Try to read company website
       if (lead.website) {
         try {
-          const webReadResult = await zai.functions.invoke('page_reader', { url: lead.website }) as { content?: string } | null;
-          if (webReadResult && typeof webReadResult === 'object' && 'content' in webReadResult) {
-            webData += '\n' + (webReadResult as { content: string }).content.slice(0, 3000);
+          const webReadResult = await webRead(lead.website, 'text');
+          if (webReadResult.success && webReadResult.data.content) {
+            webData += '\n' + webReadResult.data.content.slice(0, 3000);
           }
         } catch { /* Website read failed */ }
       }
     } catch { /* Web search unavailable */ }
 
-    // Build enrichment prompt
     const contextSection = webData
-      ? `WEB RESEARCH DATA:\n${webData}\n\nUse the above web research data to fill fields accurately.`
-      : `No web data was available. Use the company name "${lead.companyName}", website domain "${lead.website || 'N/A'}", and your training knowledge to make reasonable inferences.`;
+      ? `WEB RESEARCH DATA:\n${webData}\n\nUse the above web research data to fill fields accurately. Do NOT use fields you cannot verify from this data.`
+      : `No web data was available. Use the company name "${lead.companyName}", website domain "${lead.website || 'N/A'}", and your training knowledge — but only for facts you are confident apply to THIS specific entity.`;
 
-    const fieldsToFill = emptyFields.length > 0 ? emptyFields : ['industry', 'subIndustry', 'employeeCount', 'revenueEstimate', 'techStack'];
+    const fieldsToFill = emptyFields.length > 0 ? emptyFields : [];
+
+    if (fieldsToFill.length === 0) {
+      return {
+        capability: 'web_enrich', status: 'completed',
+        result: { lead: JSON.parse(JSON.stringify(lead)), fieldsEnriched: [], dataPointsFound: 0, webDataFound },
+        durationMs: Date.now() - start, modelUsed: MODEL_PRIMARY, fieldsUpdated: [],
+      };
+    }
 
     const inferredIndustry = lead.industry || inferIndustryFromName(lead.companyName || '');
 
@@ -283,64 +299,62 @@ export async function processWebEnrich(leadId: string): Promise<EnrichmentStepRe
 
     try {
       const enriched = await callLLMForJSON<Record<string, unknown>>(
-        `You are a B2B data enrichment specialist. Fill in missing company fields with accurate, specific data. Use web research data if provided, otherwise use your training knowledge. Return ONLY a valid JSON object. Never return null — always provide your best estimate.`,
+        `You are a B2B data enrichment specialist. Fill in missing company fields based on the provided research data. Be factual — use null for anything you cannot determine. Return ONLY a valid JSON object.
+
+ENTITY-CONSISTENCY RULES (critical):
+- The target entity is the SPECIFIC business "${lead.companyName}" located in ${lead.city || 'its listed city'}, ${lead.country || 'its listed country'} — NOT its global parent or sibling entities.
+- Location fields (hqAddress, city, stateProvince, postalCode) must describe THIS entity's office. A global parent's headquarters address is WRONG for this lead — use null instead.
+- When web results refer to a different entity with a similar name, use null for that field.`,
         `COMPANY: ${lead.companyName}
 INDUSTRY: ${inferredIndustry}
 WEBSITE: ${lead.website || 'Unknown'}
 CITY: ${lead.city || 'Unknown'}
 COUNTRY: ${lead.country || 'Unknown'}
-EMPLOYEES: ${lead.employeeCount || 'Unknown'}
-REVENUE: ${lead.revenueEstimate || 'Unknown'}
-TECH STACK: ${lead.techStack || 'Unknown'}
-CEO: ${lead.ceoName || 'Unknown'}
-KEY CONTACT: ${lead.keyContactName || 'Unknown'}
 
 ${contextSection}
 
 FIELDS TO FILL:
 ${fieldsToFill.join(', ')}
 
-IMPORTANT RULES:
-1. For "industry" — be specific (e.g., "SaaS", "FinTech", "HealthTech" not just "Technology")
-2. For "employeeCount" — use range format (e.g., "51-200", "201-500")
-3. For "revenueEstimate" — use range format (e.g., "$10M-$50M", "$100M-$500M")
-4. For "techStack" — list 5-8 likely technologies separated by commas
-5. For "foundingYear" — provide your best estimate as a 4-digit year
-6. Never return null — always provide reasonable estimates`,
+Respond ONLY with a JSON object containing the filled fields. Use null for fields you cannot determine for THIS specific entity. Never guess personal emails or direct phone lines — they are almost never public.`,
         { temperature: 0.2, maxTokens: 3000, model: MODEL_PRIMARY, thinkingBudget: 'standard' }
       );
 
       if (enriched) enrichedData = enriched;
     } catch (llmErr) {
-      console.warn('[orchestrator] Web enrich LLM failed, using heuristics:', llmErr);
-      // Fill with rich heuristics
-      if (!lead.industry) enrichedData.industry = inferredIndustry;
-      if (!lead.subIndustry) enrichedData.subIndustry = inferredIndustry;
-      if (!lead.employeeCount) enrichedData.employeeCount = inferCompanySize(lead.companyName || '', inferredIndustry);
-      if (!lead.revenueEstimate) enrichedData.revenueEstimate = inferRevenue(lead.employeeCount || enrichedData.employeeCount as string);
-      if (!lead.techStack) enrichedData.techStack = (INDUSTRY_TECH_STACKS[inferredIndustry] || INDUSTRY_TECH_STACKS['Business Services']).slice(0, 6).join(', ');
-      if (!lead.ownershipType) enrichedData.ownershipType = 'Private';
+      console.warn('[orchestrator] Web enrich LLM failed:', llmErr);
     }
 
-    // Persist enriched fields
+    // ── Whitelist guard (canonical): only currently-empty FILLABLE_FIELDS
+    // columns reach Prisma; wrong-entity location answers are dropped. ──
+    const payload = sanitizeEnrichmentPayload(leadRecord, enrichedData, FILLABLE_FIELDS);
+
+    // Persist enriched fields + deterministic score refresh
     const updateData: Record<string, unknown> = { enrichedAt: new Date() };
     if (lead.stage === 'new') updateData.stage = 'enriched';
 
-    const fieldsUpdated: string[] = [];
-    for (const [key, value] of Object.entries(enrichedData)) {
-      if (value !== null && value !== undefined && value !== '' && emptyFields.includes(key)) {
-        updateData[key] = value;
-        fieldsUpdated.push(key);
-      }
-    }
+    const fieldsUpdated: string[] = Object.keys(payload);
 
+    let updatedLead = lead;
     if (fieldsUpdated.length > 0) {
-      await db.lead.update({ where: { id: leadId }, data: updateData });
+      const postFill = { ...leadRecord, ...payload };
+      const { dataCompleteness, leadScore, leadTier } = refreshDerivedScores(postFill);
+      const stage = nextStage(lead.stage, leadScore);
+      updatedLead = await db.lead.update({
+        where: { id: leadId },
+        data: {
+          ...payload,
+          dataCompleteness,
+          leadScore,
+          leadTier: leadTier as string,
+          stage,
+          enrichedAt: new Date(),
+          ...(stage === 'qualified' && !lead.qualifiedAt ? { qualifiedAt: new Date() } : {}),
+        },
+      }) as typeof lead;
     } else {
       await db.lead.update({ where: { id: leadId }, data: { enrichedAt: new Date() } });
     }
-
-    const updatedLead = await db.lead.findUnique({ where: { id: leadId } });
 
     const result = {
       lead: updatedLead ? JSON.parse(JSON.stringify(updatedLead)) : JSON.parse(JSON.stringify(lead)),
@@ -385,47 +399,57 @@ export async function processAIScoring(leadId: string): Promise<EnrichmentStepRe
     const hasEmail = !!(lead.keyContactEmail || lead.generalEmail);
     const hasTechStack = !!lead.techStack;
 
-    // Rich heuristic scoring
-    let firmographicScore = 35;
-    if (['Technology', 'Finance', 'Healthcare', 'SaaS', 'AI'].some(i => inferredIndustry.toLowerCase().includes(i.toLowerCase()))) firmographicScore += 20;
-    if (isLargeCompany) firmographicScore += 15;
-    if (hasWebsite) firmographicScore += 10;
-    firmographicScore = Math.min(100, firmographicScore);
+    // ── Heuristic baseline on the CANONICAL 4-dimension taxonomy ─────
+    // (firmographic / intent / reachability / strategic — the DB columns).
+    // The old heuristic scored a DIFFERENT taxonomy (technographic /
+    // behavioral / situational / economic) and force-mapped it onto the
+    // DB columns on write, producing numbers that meant something else.
+    let heuristicFirmographic = 35;
+    if (['Technology', 'Finance', 'Healthcare', 'SaaS', 'AI'].some(i => inferredIndustry.toLowerCase().includes(i.toLowerCase()))) heuristicFirmographic += 20;
+    if (isLargeCompany) heuristicFirmographic += 15;
+    if (hasWebsite) heuristicFirmographic += 10;
+    heuristicFirmographic = Math.min(100, heuristicFirmographic);
 
-    let technographicScore = 25;
-    if (hasTechStack) technographicScore += 25;
-    if (hasWebsite) technographicScore += 15;
-    if (lead.linkedinUrl) technographicScore += 10;
-    technographicScore = Math.min(100, technographicScore);
+    let heuristicReachability = 25;
+    if (hasEmail) heuristicReachability += 25;
+    if (hasContact) heuristicReachability += 15;
+    if (lead.phoneMain) heuristicReachability += 10;
+    if (lead.linkedinUrl) heuristicReachability += 10;
+    heuristicReachability = Math.min(100, heuristicReachability);
 
     const stageScores: Record<string, number> = { new: 25, enriched: 35, qualified: 50, contacted: 60, engaged: 72, negotiating: 85, closed_won: 95, nurture: 30 };
-    let behavioralScore = stageScores[lead.stage] || 35;
-    if (lead.lastContactDate) behavioralScore += 8;
-    behavioralScore = Math.min(100, behavioralScore);
+    let heuristicIntent = stageScores[lead.stage] || 35;
+    if (lead.lastContactDate) heuristicIntent += 8;
+    heuristicIntent = Math.min(100, heuristicIntent);
 
-    let situationalScore = 30;
-    if (lead.country) situationalScore += 10;
-    if (lead.city) situationalScore += 5;
-    if (inferredIndustry) situationalScore += 10;
-    situationalScore = Math.min(100, situationalScore);
+    let heuristicStrategic = 30;
+    if (lead.country) heuristicStrategic += 10;
+    if (lead.city) heuristicStrategic += 5;
+    if (inferredIndustry) heuristicStrategic += 10;
+    if (isLargeCompany) heuristicStrategic += 15;
+    if (lead.revenueEstimate) heuristicStrategic += 10;
+    heuristicStrategic = Math.min(100, heuristicStrategic);
 
-    let economicScore = 25;
-    if (isLargeCompany) economicScore += 25;
-    if (lead.employeeCount) economicScore += 10;
-    if (lead.revenueEstimate) economicScore += 15;
-    economicScore = Math.min(100, economicScore);
-
+    // Canonical composite from the canonical weights — the old heuristic
+    // used its own ad-hoc weights (0.25/0.15/0.30/0.15/0.15) so its
+    // "overallScore" was not comparable to any other scoring path.
+    const heuristicDimensions = {
+      firmographicScore: { score: heuristicFirmographic, rationale: `${lead.companyName} operates in ${inferredIndustry}${lead.country ? ` based in ${lead.country}` : ''}. ${lead.employeeCount ? `Estimated ${lead.employeeCount} employees.` : 'Employee count unknown.'} ${hasWebsite ? 'Has web presence.' : 'No website on file.'}` },
+      reachabilityScore: { score: heuristicReachability, rationale: `${hasContact ? `Contact: ${lead.keyContactName}.` : 'No key contact identified.'} ${hasEmail ? 'Email on file.' : 'No email address on file.'} ${lead.phoneMain ? 'Phone on file.' : 'No phone number available.'}` },
+      intentScore: { score: heuristicIntent, rationale: `Lead is in "${lead.stage}" stage. ${lead.lastContactDate ? `Last contacted on ${new Date(lead.lastContactDate).toLocaleDateString()}.` : 'No contact history yet.'}` },
+      strategicScore: { score: heuristicStrategic, rationale: `${lead.country ? `Located in ${lead.country}` : 'Location unknown'}, operating in ${inferredIndustry}. ${lead.revenueEstimate ? `Revenue: ${lead.revenueEstimate}.` : 'No revenue data.'} ${hasTechStack ? `Tech stack on file.` : 'No tech stack data.'}` },
+    };
     const heuristicScoring = {
-      overallScore: Math.round(firmographicScore * 0.25 + technographicScore * 0.15 + behavioralScore * 0.30 + situationalScore * 0.15 + economicScore * 0.15),
+      overallScore: compositeScore({
+        firmographicScore: heuristicFirmographic,
+        intentScore: heuristicIntent,
+        reachabilityScore: heuristicReachability,
+        strategicScore: heuristicStrategic,
+        dataCompleteness: refreshDerivedScores(lead as unknown as Record<string, unknown>).dataCompleteness,
+      }),
       tier: '' as string,
       confidence: 0.55,
-      dimensions: {
-        firmographic: { score: firmographicScore, rationale: `${lead.companyName} operates in ${inferredIndustry}${lead.country ? ` based in ${lead.country}` : ''}. ${lead.employeeCount ? `Estimated ${lead.employeeCount} employees.` : 'Employee count unknown.'} ${hasWebsite ? 'Has web presence.' : 'No website on file.'}` },
-        technographic: { score: technographicScore, rationale: `${hasTechStack ? `Tech stack includes: ${String(lead.techStack).slice(0, 100)}` : 'No tech stack data available — inferred from industry patterns.'} ${hasWebsite ? `Website: ${lead.website}` : ''}` },
-        behavioral: { score: behavioralScore, rationale: `Lead is in "${lead.stage}" stage. ${lead.lastContactDate ? `Last contacted on ${new Date(lead.lastContactDate).toLocaleDateString()}.` : 'No contact history yet.'}` },
-        situational: { score: situationalScore, rationale: `${lead.country ? `Located in ${lead.country}` : 'Location unknown'}, operating in ${inferredIndustry}. ${lead.stage === 'new' ? 'Freshly discovered with enrichment potential.' : `Currently in ${lead.stage} stage.`}` },
-        economic: { score: economicScore, rationale: `${lead.revenueEstimate ? `Revenue: ${lead.revenueEstimate}` : 'No revenue data.'} ${lead.employeeCount ? `${lead.employeeCount} employees.` : 'Company size unknown.'}` },
-      },
+      dimensions: heuristicDimensions,
       signals: {
         positive: [
           `${inferredIndustry} sector is a strong ICP match`,
@@ -456,9 +480,9 @@ export async function processAIScoring(leadId: string): Promise<EnrichmentStepRe
       nextBestChannel: hasEmail ? 'email' : lead.linkedinUrl ? 'linkedin' : 'email',
       outreachAngle: `Reference ${lead.companyName}'s position in ${inferredIndustry} and offer a quick discovery call.`,
     };
-    heuristicScoring.tier = heuristicScoring.overallScore >= 88 ? 'super_hot' : heuristicScoring.overallScore >= 65 ? 'hot' : heuristicScoring.overallScore >= 40 ? 'warm' : 'cold';
+    heuristicScoring.tier = getTierForScore(heuristicScoring.overallScore);
 
-    // Try LLM enhancement
+    // Try LLM enhancement — on the CANONICAL taxonomy
     let scoring = heuristicScoring;
 
     try {
@@ -470,25 +494,29 @@ export async function processAIScoring(leadId: string): Promise<EnrichmentStepRe
       };
 
       const llmScoring = await callLLMForJSON<{
-        overallScore?: number; tier?: string; confidence?: number;
-        dimensions?: Record<string, { score: number; rationale: string }>;
+        firmographicScore?: number; intentScore?: number; reachabilityScore?: number; strategicScore?: number;
+        confidence?: number;
         signals?: { positive: string[]; negative: string[]; missing: string[] };
         recommendedActions?: string[]; riskFactors?: string[];
         nextBestChannel?: string; outreachAngle?: string;
       }>(
-        `You are a senior B2B lead qualification expert. Score this lead across 5 dimensions. NEVER score any dimension as 0 — use minimum 15. Return ONLY valid JSON.`,
-        `LEAD SNAPSHOT:\n${JSON.stringify(leadSnapshot, null, 2)}\n\nScore this lead now. Never return 0 for any dimension.`,
+        `You are a senior B2B lead qualification expert. Score this lead across the 4 dimensions on a 0-100 scale based STRICTLY on the data available. Do not inflate — a lead with weak signals scores low. Return ONLY valid JSON.`,
+        `LEAD SNAPSHOT:\n${JSON.stringify(leadSnapshot, null, 2)}\n\nReturn JSON with: firmographicScore, intentScore, reachabilityScore, strategicScore (each 0-100), confidence (0-1), signals {positive[],negative[],missing[]}, recommendedActions[], riskFactors[], nextBestChannel, outreachAngle.`,
         { temperature: 0.3, maxTokens: 3000, model: MODEL_PRIMARY, thinkingBudget: 'standard' }
       );
 
-      if (llmScoring && llmScoring.overallScore && llmScoring.overallScore > 0) {
+      if (llmScoring && (llmScoring.firmographicScore != null || llmScoring.intentScore != null || llmScoring.reachabilityScore != null || llmScoring.strategicScore != null)) {
+        // Map LLM canonical dims onto the heuristic shape (keep rationales)
+        const llmDims = {
+          firmographicScore: { score: clampScore(llmScoring.firmographicScore ?? heuristicFirmographic), rationale: `LLM-scored firmographic profile of ${lead.companyName}.` },
+          intentScore: { score: clampScore(llmScoring.intentScore ?? heuristicIntent), rationale: `LLM-scored intent from stage "${lead.stage}" and outreach history.` },
+          reachabilityScore: { score: clampScore(llmScoring.reachabilityScore ?? heuristicReachability), rationale: `LLM-scored reachability from available contact channels.` },
+          strategicScore: { score: clampScore(llmScoring.strategicScore ?? heuristicStrategic), rationale: `LLM-scored strategic value in ${inferredIndustry}.` },
+        };
         scoring = {
-          overallScore: Math.max(llmScoring.overallScore, 15),
-          tier: ['super_hot', 'hot', 'warm', 'cold'].includes(llmScoring.tier || '') ? llmScoring.tier! : heuristicScoring.tier,
+          ...heuristicScoring,
+          dimensions: llmDims,
           confidence: llmScoring.confidence || heuristicScoring.confidence,
-          dimensions: Object.fromEntries(
-            Object.entries(llmScoring.dimensions || {}).map(([key, val]) => [key, { score: Math.max(val.score || 30, 15), rationale: val.rationale || heuristicScoring.dimensions[key as keyof typeof heuristicScoring.dimensions]?.rationale || 'Based on available data.' }])
-          ),
           signals: llmScoring.signals?.positive?.length ? llmScoring.signals : heuristicScoring.signals,
           recommendedActions: llmScoring.recommendedActions?.length ? llmScoring.recommendedActions : heuristicScoring.recommendedActions,
           riskFactors: llmScoring.riskFactors?.length ? llmScoring.riskFactors : heuristicScoring.riskFactors,
@@ -500,20 +528,55 @@ export async function processAIScoring(leadId: string): Promise<EnrichmentStepRe
       console.warn('[orchestrator] AI scoring LLM failed, using heuristics:', llmErr);
     }
 
-    // Persist scores
+    // ── MONOTONIC MERGE + CANONICAL COMPOSITE ─────────────────────────
+    // A rescoring pass may RAISE a dimension (new positive evidence) but
+    // never LOWER one — the LLM sees "Unknown" for unfilled fields and
+    // previously destroyed researched scores (observed live: a super_hot
+    // 90/100 lead dropped to 64 in one pipeline run). The composite score
+    // and tier are always recomputed deterministically from the merged
+    // dimensions — never taken from the LLM verbatim.
     const fieldsUpdated: string[] = [];
-    const completeness = computeDataCompleteness(lead);
+    const merged = mergeDimensionScores(
+      {
+        firmographicScore: lead.firmographicScore,
+        intentScore: lead.intentScore,
+        reachabilityScore: lead.reachabilityScore,
+        strategicScore: lead.strategicScore,
+      },
+      {
+        firmographicScore: scoring.dimensions.firmographicScore.score,
+        intentScore: scoring.dimensions.intentScore.score,
+        reachabilityScore: scoring.dimensions.reachabilityScore.score,
+        strategicScore: scoring.dimensions.strategicScore.score,
+      },
+    );
+    const dataCompleteness = refreshDerivedScores(lead as unknown as Record<string, unknown>).dataCompleteness;
+    const leadScore = compositeScore({ ...merged, dataCompleteness });
+    const leadTier = getTierForScore(leadScore);
+
+    // Report the MERGED (persisted) numbers back to callers
+    scoring = {
+      ...scoring,
+      overallScore: leadScore,
+      tier: leadTier,
+      dimensions: {
+        firmographicScore: { ...scoring.dimensions.firmographicScore, score: merged.firmographicScore },
+        intentScore: { ...scoring.dimensions.intentScore, score: merged.intentScore },
+        reachabilityScore: { ...scoring.dimensions.reachabilityScore, score: merged.reachabilityScore },
+        strategicScore: { ...scoring.dimensions.strategicScore, score: merged.strategicScore },
+      },
+    };
 
     await db.lead.update({
       where: { id: leadId },
       data: {
-        leadScore: scoring.overallScore,
-        leadTier: scoring.tier as 'super_hot' | 'hot' | 'warm' | 'cold',
-        firmographicScore: scoring.dimensions?.firmographic?.score ?? lead.firmographicScore,
-        intentScore: Math.max(scoring.dimensions?.behavioral?.score ?? 0, scoring.dimensions?.situational?.score ?? 0),
-        reachabilityScore: scoring.dimensions?.technographic?.score ?? lead.reachabilityScore,
-        strategicScore: Math.max(scoring.dimensions?.economic?.score ?? 0, scoring.dimensions?.situational?.score ?? 0),
-        dataCompleteness: completeness,
+        leadScore,
+        leadTier,
+        firmographicScore: merged.firmographicScore,
+        intentScore: merged.intentScore,
+        reachabilityScore: merged.reachabilityScore,
+        strategicScore: merged.strategicScore,
+        dataCompleteness,
         stage: lead.stage === 'new' ? 'enriched' : lead.stage,
       },
     });
@@ -678,17 +741,15 @@ Return: { "conversionProbability": 0.0-1.0, "estimatedDealSize": number, "estima
       console.warn('[orchestrator] Conversion prediction LLM failed:', llmErr);
     }
 
-    // Persist
-    try {
-      const newStrategicScore = Math.round(prediction.conversionProbability * 100);
-      if (newStrategicScore > (lead.strategicScore || 0)) {
-        await db.lead.update({ where: { id: leadId }, data: { strategicScore: newStrategicScore } });
-      }
-    } catch { /* persist failed */ }
+    // NOTE: predictions are ANALYSIS OUTPUTS, not evidence. They are
+    // returned (and cached) for display — they must never be written into
+    // the lead's dimension scores. The old code set strategicScore to an
+    // arbitrary constant derived from a GUESSED deal size (e.g. dealSize
+    // >= 100000 → strategicScore 80), fabricating a qualification score.
 
     cacheCapabilityResult(leadId, 'predict_conversion', prediction, { leadScore: lead.leadScore, stage: lead.stage });
 
-    return { capability: 'predict_conversion', status: 'completed', result: prediction, durationMs: Date.now() - start, modelUsed: MODEL_PRIMARY, fieldsUpdated: ['strategicScore'] };
+    return { capability: 'predict_conversion', status: 'completed', result: prediction, durationMs: Date.now() - start, modelUsed: MODEL_PRIMARY };
   } catch (err) {
     console.error('[orchestrator] Conversion prediction failed:', err);
     return { capability: 'predict_conversion', status: 'failed', result: null, durationMs: Date.now() - start };
@@ -730,13 +791,9 @@ export async function processDealSize(leadId: string): Promise<EnrichmentStepRes
 
     const result = { dealSize, reasoning, industry: inferredIndustry, dealRange: dealConfig.range };
 
-    // Persist
-    try {
-      const strategicBoost = dealSize >= 100000 ? 80 : dealSize >= 50000 ? 65 : dealSize >= 20000 ? 50 : 35;
-      if (strategicBoost > (lead.strategicScore || 0)) {
-        await db.lead.update({ where: { id: leadId }, data: { strategicScore: strategicBoost } });
-      }
-    } catch { /* persist failed */ }
+    // Analysis output only — a guessed deal size is not evidence for a
+    // qualification dimension (previously wrote strategicScore 80/65/50/35
+    // constants straight from the deal-size bucket).
 
     return { capability: 'predict_deal', status: 'completed', result, durationMs: Date.now() - start, modelUsed: MODEL_PRIMARY };
   } catch (err) {
@@ -780,8 +837,6 @@ export async function processBehavioralProfile(leadId: string): Promise<Enrichme
     };
 
     const engagementLevel = stageEngagement[lead.stage] || 'cold';
-    const intentScoreMap: Record<string, number> = { highly_engaged: 85, engaged: 70, moderately_engaged: 50, dormant: 30, cold: 15 };
-    const newIntentScore = intentScoreMap[engagementLevel] || 40;
 
     // Build timeline from lead dates
     const timeline: Array<{ timestamp: string; eventType: string; summary: string }> = [];
@@ -811,16 +866,13 @@ export async function processBehavioralProfile(leadId: string): Promise<Enrichme
       }
     } catch { /* keep heuristic interests */ }
 
-    // Persist
-    try {
-      if (newIntentScore > (lead.intentScore || 0)) {
-        await db.lead.update({ where: { id: leadId }, data: { intentScore: newIntentScore } });
-      }
-    } catch { /* persist failed */ }
+    // Analysis output only — an engagement-level heuristic mapped to a
+    // number (highly_engaged → 85) is not measured intent evidence and is
+    // never written to intentScore.
 
     cacheCapabilityResult(leadId, 'behavioral_profile', profile, { leadScore: lead.leadScore, stage: lead.stage });
 
-    return { capability: 'behavioral_profile', status: 'completed', result: profile, durationMs: Date.now() - start, modelUsed: MODEL_PRIMARY, fieldsUpdated: ['intentScore'] };
+    return { capability: 'behavioral_profile', status: 'completed', result: profile, durationMs: Date.now() - start, modelUsed: MODEL_PRIMARY };
   } catch (err) {
     console.error('[orchestrator] Behavioral profile failed:', err);
     return { capability: 'behavioral_profile', status: 'failed', result: null, durationMs: Date.now() - start };
@@ -1032,7 +1084,39 @@ export async function runFullPipeline(leadId: string, capabilities?: EnrichmentC
   }
 
   // Get the fully updated lead
-  const updatedLead = await db.lead.findUnique({ where: { id: leadId } });
+  let updatedLead = await db.lead.findUnique({ where: { id: leadId } });
+
+  // ── Final deterministic consistency pass ──────────────────────────
+  // Every step above persists through guarded paths, but multiple steps
+  // in one run can leave the derived columns (dataCompleteness /
+  // leadScore / leadTier) stale relative to the final field state. One
+  // canonical recompute at the end guarantees the persisted scores
+  // always match the persisted data — no matter which steps ran.
+  if (updatedLead) {
+    const finalLead = updatedLead as unknown as Record<string, unknown>;
+    const derived = refreshDerivedScores(finalLead);
+    const expectedScore = compositeScore({
+      firmographicScore: clampScore(finalLead.firmographicScore),
+      intentScore: clampScore(finalLead.intentScore),
+      reachabilityScore: clampScore(finalLead.reachabilityScore),
+      strategicScore: clampScore(finalLead.strategicScore),
+      dataCompleteness: derived.dataCompleteness,
+    });
+    if (
+      (updatedLead.leadScore ?? null) !== expectedScore ||
+      (updatedLead.leadTier ?? null) !== derived.leadTier ||
+      (updatedLead.dataCompleteness ?? null) !== derived.dataCompleteness
+    ) {
+      updatedLead = await db.lead.update({
+        where: { id: leadId },
+        data: {
+          dataCompleteness: derived.dataCompleteness,
+          leadScore: derived.leadScore,
+          leadTier: derived.leadTier,
+        },
+      });
+    }
+  }
 
   const completedCount = steps.filter(s => s.status === 'completed' || s.status === 'cached').length;
   const overallStatus: EnrichmentOrchestrationResult['overallStatus'] =
@@ -1055,6 +1139,9 @@ export async function runFullPipeline(leadId: string, capabilities?: EnrichmentC
 
 function buildRichBANT(lead: Record<string, any>, industry: string) {
   const companyName = lead.companyName || 'Unknown';
+  // Company-size signal for the heuristic fallback (was referenced but never
+  // defined — a ReferenceError that crashed every orchestrator BANT run).
+  const isLargeCompany = /201-500|501-1000|1001-5000|5000\+/.test(String(lead.employeeCount || ''));
 
   const highNeedIndustries = ['Technology', 'Finance', 'Healthcare', 'Retail & E-Commerce', 'Manufacturing'];
   const needLevel = highNeedIndustries.includes(industry) ? 'high' : 'medium';
@@ -1101,7 +1188,13 @@ function buildRichBANT(lead: Record<string, any>, industry: string) {
         triggerEvent: needLevel === 'high' ? 'Quarterly budget review or competitive pressure from AI-adopting peers' : 'Industry conference or peer recommendation',
       },
     },
-    inferredFields: buildInferredFields(lead, industry),
+    // NOTE: the heuristic deliberately does NOT invent data fields
+    // (employeeCount/revenueEstimate/techStack guesses from the company
+    // NAME are fabrication — they pollute the lead and block real
+    // enrichment, because a guessed value makes the field "non-empty").
+    // Heuristic BANT levels are reasoning, not data; LLM-inferred fields
+    // (whitelisted) remain the only path that fills columns.
+    inferredFields: {},
     talkingPoints: [
       `Reference ${companyName}'s position in the ${industry} sector and how peers are optimizing their sales pipeline`,
       `Highlight how automated lead qualification can reduce their cost-per-acquisition by 30-50%`,
@@ -1124,9 +1217,11 @@ function buildRichBANT(lead: Record<string, any>, industry: string) {
 }
 
 function buildInferredFields(lead: Record<string, any>, industry: string): Record<string, unknown> {
+  // Retained for callers that explicitly want NAME-BASED estimates for
+  // display purposes. NEVER persisted: guessed values make fields
+  // "non-empty" and block real web enrichment.
   const fields: Record<string, unknown> = {};
   if (!lead.industry) fields.industry = industry;
-  if (!lead.subIndustry) fields.subIndustry = industry;
   if (!lead.employeeCount) fields.employeeCount = inferCompanySize(lead.companyName || '', industry);
   if (!lead.revenueEstimate) fields.revenueEstimate = inferRevenue(lead.employeeCount || fields.employeeCount as string);
   if (!lead.techStack) fields.techStack = (INDUSTRY_TECH_STACKS[industry] || INDUSTRY_TECH_STACKS['Business Services']).slice(0, 6).join(', ');
@@ -1227,12 +1322,6 @@ function inferRevenue(employeeCount: string | null): string {
     '201-500': '$100M-$500M', '501-1000': '$500M-$1B', '1001-5000': '$1B-$5B', '5000+': '$5B+',
   };
   return sizeMap[employeeCount || '11-50'] || '$5M-$25M';
-}
-
-function computeDataCompleteness(lead: Record<string, unknown>): number {
-  const fields = ['industry', 'subIndustry', 'website', 'city', 'country', 'phoneMain', 'generalEmail', 'ceoName', 'keyContactName', 'keyContactTitle', 'employeeCount', 'revenueEstimate', 'foundingYear', 'linkedinUrl', 'techStack'];
-  const filled = fields.filter(f => lead[f] !== null && lead[f] !== undefined && lead[f] !== '').length;
-  return Math.round((filled / fields.length) * 100);
 }
 
 function intelligenceToMarkdown(intel: CompanyIntelligence, companyName: string): string {

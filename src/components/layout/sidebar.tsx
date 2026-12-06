@@ -32,6 +32,7 @@ import {
   Plug,
   Briefcase,
   Boxes,
+  HeartPulse,
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { Button } from '@/components/ui/button';
@@ -59,6 +60,7 @@ const navItems: NavItem[] = [
   { view: 'icp', label: 'ICP Builder', icon: Crosshair, minGrade: 'standard', upgradePlanId: 'scout' },
   { view: 'campaigns', label: 'Campaigns', icon: Target, minGrade: 'standard', upgradePlanId: 'scout' },
   { view: 'leads', label: 'Leads', icon: Users, minGrade: 'standard', upgradePlanId: 'scout' },
+  { view: 'lifecycle', label: 'Lifecycle OS', icon: HeartPulse, minGrade: 'standard', upgradePlanId: 'scout' },
   { view: 'data-enrichment', label: 'Enrichment', icon: Database, minGrade: 'standard', upgradePlanId: 'scout' },
   { view: 'connectors', label: 'Connectors', icon: Plug, minGrade: 'standard', upgradePlanId: 'scout' },
   { view: 'agents', label: 'Agents', icon: Bot, minGrade: 'professional', upgradePlanId: 'command' },

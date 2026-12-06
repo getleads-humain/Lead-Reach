@@ -121,6 +121,37 @@ export async function PUT(request: NextRequest, { params }: { params: Promise<{ 
       data: updateData,
     });
 
+    // ── Revenue Lifecycle OS hooks (event-first, doc §6.2) ──────────────
+    // 1. A human-confirmed closed_won triggers the Relay handoff FIRST:
+    //    account (identity-resolved), buying committee, opportunity,
+    //    contract and onboarding plan (Relay emits its own events).
+    // 2. Then the stage change itself becomes an immutable LifecycleEvent —
+    //    emitted after conversion so it lands on the account timeline.
+    if (body.stage && body.stage !== existing.stage) {
+      try {
+        if (body.stage === 'closed_won') {
+          const { convertWonLead } = await import('@/lib/lifecycle/conversion');
+          await convertWonLead(id, { actorType: 'user', actorId: null });
+        }
+        const { recordEvent } = await import('@/lib/lifecycle/events');
+        const linked = await db.lead.findUnique({ where: { id }, select: { accountId: true } });
+        await recordEvent({
+          eventType: 'lead_stage_changed',
+          accountId: linked?.accountId ?? existing.accountId,
+          entityType: 'lead',
+          entityId: id,
+          actorType: 'user',
+          actorId: null,
+          summary: `Lead "${existing.displayName || existing.companyName}": ${existing.stage} → ${body.stage}`,
+          payload: { from: existing.stage, to: body.stage },
+        });
+      } catch (hookError) {
+        // The stage change itself succeeded — a lifecycle hook failure must
+        // never block the user's pipeline action; it is logged for ops.
+        console.error('[leads/[id] PUT] lifecycle hook failed:', hookError);
+      }
+    }
+
     return NextResponse.json(lead);
   } catch (error) {
     console.error('Error updating lead:', error);

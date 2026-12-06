@@ -17,6 +17,7 @@ export type ViewType =
   | 'icp'
   | 'campaigns'
   | 'leads'
+  | 'lifecycle'
   | 'data-enrichment'
   | 'connectors'
   | 'agents'
@@ -59,6 +60,7 @@ const VIEW_MIN_GRADE: Record<ViewType, 'free' | 'standard' | 'professional' | 'e
   'prospect-discovery': 'free',
   'icp': 'free',
   'leads': 'free',
+  'lifecycle': 'free',
   'reports': 'free',
   'campaigns': 'free',
   'outreach': 'free',

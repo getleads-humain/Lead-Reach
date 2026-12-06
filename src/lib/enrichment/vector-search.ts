@@ -88,7 +88,7 @@ export async function findSimilarLeads(
 
     if (!targetEmbedding || targetEmbedding.length === 0) {
       // Fallback to keyword-based matching if embeddings are unavailable
-      return findSimilarLeadsByKeywords(lead, limit);
+      return await findSimilarLeadsByKeywords(lead, limit);
     }
 
     // Get candidate leads (exclude the target)
@@ -127,11 +127,23 @@ export async function findSimilarLeads(
       }
     }
 
-    return results
+    const embedded = results
       .sort((a, b) => b.similarity - a.similarity)
       .slice(0, limit);
+
+    // Embedding path can silently produce 0 matches (e.g. all candidate
+    // embeddings failed) — degrade to attribute matching instead of [].
+    if (embedded.length === 0) {
+      return await findSimilarLeadsByKeywords(lead, limit);
+    }
+    return embedded;
   } catch (error) {
     console.error('[vector-search] findSimilarLeads failed:', error);
+    // Only fall back when we actually have a lead record to match against
+    try {
+      const target = await db.lead.findUnique({ where: { id: leadId } });
+      if (target) return await findSimilarLeadsByKeywords(target as unknown as Record<string, any>, limit);
+    } catch { /* fallthrough */ }
     return [];
   }
 }
@@ -140,19 +152,94 @@ export async function findSimilarLeads(
 // Keyword-based similarity fallback
 // ============================================================
 
-function findSimilarLeadsByKeywords(
+/**
+ * Deterministic attribute-based similarity — the fallback when the
+ * embedding service is unavailable. Previously this was a stub that
+ * returned [], so /api/leads/similar always came back empty.
+ *
+ * Weights favour the attributes that define a lookalike account:
+ * same industry and sub-industry, same region (country > city),
+ * similar headcount band, similar revenue band, same ownership type.
+ */
+async function findSimilarLeadsByKeywords(
   lead: Record<string, any>,
   limit: number,
-): SimilarLeadResult[] {
+): Promise<SimilarLeadResult[]> {
+  try {
+    const candidates = await db.lead.findMany({
+      where: {
+        id: { not: lead.id },
+        // At minimum share the industry (when the target has one) so the
+        // fallback never returns completely unrelated companies.
+        ...(lead.industry ? { industry: lead.industry } : {}),
+      },
+      take: 500,
+      orderBy: { leadScore: 'desc' },
+    });
 
-  // This is a simplified version — in production, this would use
-  // the vector database for similarity search
-  const results: SimilarLeadResult[] = [];
+    const sizeBand = (v: string | null | undefined): number => {
+      if (!v) return -1;
+      const n = parseInt(String(v).replace(/[^0-9]/g, ''), 10);
+      if (!Number.isFinite(n) || n === 0) return -1;
+      if (n < 50) return 0;
+      if (n < 200) return 1;
+      if (n < 1000) return 2;
+      if (n < 5000) return 3;
+      return 4;
+    };
+    const revenueBand = (v: string | null | undefined): number => {
+      if (!v) return -1;
+      const m = String(v).match(/([\d.]+)\s*([MK]|Billion|Million)/i);
+      if (!m) return -1;
+      const n = parseFloat(m[1]);
+      if (!Number.isFinite(n)) return -1;
+      const millions = /b/i.test(m[2]) ? n * 1000 : n;
+      if (millions < 10) return 0;
+      if (millions < 100) return 1;
+      if (millions < 500) return 2;
+      return 3;
+    };
 
-  // Score by matching attributes
-  // Note: We can't easily query all leads synchronously here,
-  // so this returns an empty array with a note to use the async version
-  return results;
+    const targetSize = sizeBand(lead.employeeCount);
+    const targetRevenue = revenueBand(lead.revenueEstimate);
+
+    const results: SimilarLeadResult[] = [];
+    for (const candidate of candidates) {
+      let score = 0;
+      if (lead.subIndustry && candidate.subIndustry && lead.subIndustry === candidate.subIndustry) score += 0.3;
+      if (lead.country && candidate.country && lead.country === candidate.country) score += 0.25;
+      if (lead.city && candidate.city && lead.city === candidate.city) score += 0.15;
+      const cSize = sizeBand(candidate.employeeCount);
+      if (targetSize >= 0 && cSize >= 0 && Math.abs(targetSize - cSize) === 0) score += 0.2;
+      else if (targetSize >= 0 && cSize >= 0 && Math.abs(targetSize - cSize) === 1) score += 0.1;
+      const cRevenue = revenueBand(candidate.revenueEstimate);
+      if (targetRevenue >= 0 && cRevenue >= 0 && targetRevenue === cRevenue) score += 0.15;
+      else if (targetRevenue >= 0 && cRevenue >= 0 && Math.abs(targetRevenue - cRevenue) === 1) score += 0.07;
+      if (lead.ownershipType && candidate.ownershipType && lead.ownershipType === candidate.ownershipType) score += 0.05;
+
+      if (score > 0) {
+        results.push({
+          leadId: candidate.id,
+          companyName: candidate.companyName,
+          industry: candidate.industry,
+          employeeCount: candidate.employeeCount,
+          revenueEstimate: candidate.revenueEstimate,
+          country: candidate.country,
+          leadScore: candidate.leadScore,
+          leadTier: candidate.leadTier,
+          stage: candidate.stage,
+          similarity: Math.round(Math.min(score, 1) * 100) / 100,
+        });
+      }
+    }
+
+    return results
+      .sort((a, b) => b.similarity - a.similarity)
+      .slice(0, limit);
+  } catch (error) {
+    console.error('[vector-search] keyword fallback failed:', error);
+    return [];
+  }
 }
 
 // ============================================================

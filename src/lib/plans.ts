@@ -236,6 +236,7 @@ const ALL_VIEWS = [
   'prospect-discovery',
   'icp',
   'leads',
+  'lifecycle',
   'reports',
   'campaigns',
   'outreach',

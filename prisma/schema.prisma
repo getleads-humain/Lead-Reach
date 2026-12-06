@@ -146,6 +146,367 @@ model Lead {
   createdAt     DateTime @default(now())
   updatedAt     DateTime @updatedAt
   outreach      Outreach[]
+
+  // ── Revenue Lifecycle OS ────────────────────────────────────────────────
+  // Canonical account this lead belongs to (identity-resolved by Gatekeeper).
+  // A Lead is the *prospecting manifestation* of an account/person at a point
+  // in time; the Account is the durable customer identity.
+  accountId     String?
+  account       Account? @relation("LeadAccounts", fields: [accountId], references: [id])
+}
+
+// ════════════════════════════════════════════════════════════════════════════
+// REVENUE LIFECYCLE OS — canonical customer graph & post-close lifecycle
+// ════════════════════════════════════════════════════════════════════════════
+// Design: LeadReach owns the full revenue lifecycle (doc §4.2): strategy →
+// discovery → enrichment → qualification → engagement → conversation →
+// opportunity → commercial → onboarding → activation → adoption → support →
+// renewal → expansion → advocacy → win-back. Lead covers prospecting; the
+// models below carry the customer graph. Every state change emits an immutable
+// LifecycleEvent so timelines/scores/dashboards are rebuildable (event-first).
+
+model Account {
+  id            String   @id @default(cuid())
+  name          String
+  // Canonical dedup key: normalized website domain (Gatekeeper resolves identity)
+  domain        String?
+  industry      String?
+  country       String?
+  city          String?
+  employeeCount Int?
+  // Lifecycle phase (state machine in src/lib/lifecycle/state-machine.ts):
+  // prospect | onboarding | activating | adopting | value_delivered | renewing
+  // | expanded | churned | opted_out | won_back
+  state         String   @default("prospect")
+  tier          String?  // launchpad, scout, command, closer, enterprise
+  mrr           Float    @default(0)
+  renewalDate   DateTime?
+  // Account hierarchy (parent/child subsidiaries)
+  parentId      String?
+  parent        Account?  @relation("AccountHierarchy", fields: [parentId], references: [id])
+  children      Account[] @relation("AccountHierarchy")
+  // Lead that became this account (Relay handoff) + all linked prospecting leads
+  sourceLeadId  String?
+  notes         String?
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  leads         Lead[]    @relation("LeadAccounts")
+  people        Person[]
+  opportunities Opportunity[]
+  contracts     Contract[]
+  onboardingPlan OnboardingPlan?
+  outcomes      Outcome[]
+  productEvents ProductEvent[]
+  supportCases  SupportCase[]
+  healthSnapshots CustomerHealthSnapshot[]
+  events        LifecycleEvent[] @relation("AccountEvents")
+  consents      ConsentRecord[]
+
+  @@unique([domain])
+  @@index([state])
+}
+
+model Person {
+  id            String   @id @default(cuid())
+  accountId     String?
+  account       Account? @relation(fields: [accountId], references: [id], onDelete: SetNull)
+  fullName      String
+  jobTitle      String?
+  // c_level, vp, director, manager, ic
+  seniority     String?
+  email         String?
+  phone         String?
+  linkedinUrl   String?
+  // Buying-committee role (doc §6.1): champion, decision_maker, economic_buyer,
+  // evaluator, blocker, procurement, legal, security, technical
+  committeeRole String?
+  // unverified, verified, quarantined (Gatekeeper verification status)
+  verificationStatus String @default("unverified")
+  sourceLeadId  String?
+  notes         String?
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  @@index([accountId])
+  @@index([email])
+}
+
+model Opportunity {
+  id          String   @id @default(cuid())
+  accountId   String
+  account     Account  @relation(fields: [accountId], references: [id], onDelete: Cascade)
+  leadId      String?
+  name        String
+  // The customer's problem being solved (mutually understood)
+  problem     String?
+  // discovery, qualification, proposal, negotiation, won, lost
+  stage       String   @default("discovery")
+  amount      Float    @default(0)
+  probability Int      @default(30)
+  competitor  String?
+  nextStep    String?
+  nextStepDueAt DateTime?
+  // JSON: [{title, owner, dueDate, status}] — DealDesk mutual action plan
+  mutualActionPlan String?
+  closedAt    DateTime?
+  lossReason  String?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  @@index([accountId, stage])
+}
+
+model Contract {
+  id          String   @id @default(cuid())
+  accountId   String
+  account     Account  @relation(fields: [accountId], references: [id], onDelete: Cascade)
+  name        String
+  // draft, active, renewing, renewed, expired, cancelled
+  status      String   @default("active")
+  startDate   DateTime @default(now())
+  renewalDate DateTime?
+  endDate     DateTime?
+  value       Float    @default(0)
+  currency    String   @default("USD")
+  billingCycle String  @default("monthly") // monthly, quarterly, annual
+  autoRenew   Boolean  @default(true)
+  terms       String?  // JSON terms snapshot at signature
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  @@index([accountId, status])
+  @@index([renewalDate])
+}
+
+model ConsentRecord {
+  id            String   @id @default(cuid())
+  accountId     String?
+  account       Account? @relation(fields: [accountId], references: [id], onDelete: SetNull)
+  subjectEmail  String?
+  subjectPhone  String?
+  // marketing, sales_outreach, product_communications, research
+  purpose       String   @default("marketing")
+  channel       String   @default("email") // email, linkedin, phone, sms
+  // consent, legitimate_interest, contract
+  legalBasis    String   @default("legitimate_interest")
+  // granted, withdrawn, objected, expired
+  status        String   @default("granted")
+  // manual, web_form, email_reply, import, api
+  source        String   @default("manual")
+  jurisdiction  String?
+  policyVersion String?
+  // How/where consent was captured (evidence trail)
+  evidence      String?
+  expiresAt     DateTime?
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  @@index([subjectEmail, status])
+  @@index([subjectPhone, status])
+}
+
+model SuppressionEntry {
+  id          String   @id @default(cuid())
+  // Normalized identifier (lowercased email / E.164 phone / lowercased domain)
+  identifier  String
+  idType      String   @default("email") // email, phone, domain
+  // opt_out, bounced, complained, legal, manual
+  reason      String   @default("opt_out")
+  scope       String   @default("all") // all, marketing, sales
+  source      String?
+  notes       String?
+  active      Boolean  @default(true)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  @@unique([identifier, idType])
+  @@index([active])
+}
+
+model LifecycleEvent {
+  id          String   @id @default(cuid())
+  // Event taxonomy (doc §6.2) — see LIFECYCLE_EVENT_TYPES in lifecycle/types.ts
+  eventType   String
+  accountId   String?
+  account     Account? @relation("AccountEvents", fields: [accountId], references: [id], onDelete: Cascade)
+  // account, person, opportunity, contract, lead, onboarding, support_case,
+  // outcome, consent, playbook, approval, decision, product_event
+  entityType  String
+  entityId    String?
+  actorType   String   @default("system") // user, agent, system
+  actorId     String?  // agent slug or user identifier
+  summary     String
+  payload     String?  // JSON detail (before/after, evidence, citations)
+  createdAt   DateTime @default(now())
+
+  @@index([accountId, createdAt])
+  @@index([eventType, createdAt])
+}
+
+model CustomerHealthSnapshot {
+  id          String   @id @default(cuid())
+  accountId   String
+  account     Account  @relation(fields: [accountId], references: [id], onDelete: Cascade)
+  overall     Int      @default(0) // 0-100 weighted composite
+  // healthy, monitor, at_risk, critical, recovering, renewing, expanded, churned, opted_out
+  state       String   @default("healthy")
+  prevState   String?
+  // Seven explainable components (doc §8) — every score ships with evidence
+  outcomeProgress    Int @default(0)   // weight 25%
+  adoptionDepth      Int @default(0)   // weight 20%
+  stakeholderCoverage Int @default(0)  // weight 15%
+  supportFriction    Int @default(100) // weight 15% (inverted: 100 = no friction)
+  relationshipSentiment Int @default(50) // weight 10%
+  commercialStability Int @default(50) // weight 10%
+  externalRisk       Int @default(100) // weight 5% (inverted: 100 = no known risk)
+  evidence    String?  // JSON per-component evidence strings
+  recommendedAction String?
+  recommendedPlaybook String?
+  computedAt  DateTime @default(now())
+
+  @@index([accountId, computedAt])
+  @@index([state])
+}
+
+model OnboardingPlan {
+  id          String   @id @default(cuid())
+  accountId   String   @unique
+  account     Account  @relation(fields: [accountId], references: [id], onDelete: Cascade)
+  ownerId     String?  // accountable human owner
+  // active, completed, stalled, cancelled
+  status      String   @default("active")
+  kickoffAt   DateTime?
+  targetFirstValueAt DateTime?
+  actualFirstValueAt  DateTime?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  milestones  OnboardingMilestone[]
+}
+
+model OnboardingMilestone {
+  id          String   @id @default(cuid())
+  planId      String
+  plan        OnboardingPlan @relation(fields: [planId], references: [id], onDelete: Cascade)
+  title       String
+  description String?
+  owner       String?
+  order       Int      @default(0)
+  // pending, in_progress, completed, blocked, skipped
+  status      String   @default("pending")
+  dueDate     DateTime?
+  completedAt DateTime?
+  blockedReason String?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  @@index([planId, status])
+}
+
+model Outcome {
+  id          String   @id @default(cuid())
+  accountId   String
+  account     Account  @relation(fields: [accountId], references: [id], onDelete: Cascade)
+  // e.g. "Reduce manual prospecting time by 50%"
+  goal        String
+  baseline    Float?
+  target      Float?
+  current     Float?
+  unit        String?  // hours, percent, leads, revenue, ...
+  method      String?  // how progress is measured
+  // not_started, on_track, achieved, at_risk, missed
+  status      String   @default("not_started")
+  evidence    String?
+  targetDate  DateTime?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  @@index([accountId, status])
+}
+
+model ProductEvent {
+  id          String   @id @default(cuid())
+  accountId   String
+  account     Account  @relation(fields: [accountId], references: [id], onDelete: Cascade)
+  // login, feature_use, workflow_completed, outcome_event, integration_success, integration_failure
+  eventType   String
+  feature     String?
+  userIdentity String?  // which end-user performed it
+  metadata    String?
+  occurredAt  DateTime @default(now())
+  createdAt   DateTime @default(now())
+
+  @@index([accountId, occurredAt])
+  @@index([eventType, occurredAt])
+}
+
+model SupportCase {
+  id          String   @id @default(cuid())
+  accountId   String
+  account     Account  @relation(fields: [accountId], references: [id], onDelete: Cascade)
+  subject     String
+  description String?
+  // bug, how_to, data, billing, feature_request, security
+  category    String?
+  // low, normal, high, urgent (drives SLA: 48h/24h/8h/2h first response)
+  severity    String   @default("normal")
+  // open, in_progress, waiting_customer, resolved, escalated, closed
+  status      String   @default("open")
+  slaDueAt    DateTime?
+  firstResponseAt DateTime?
+  resolvedAt  DateTime?
+  rootCause   String?
+  csat        Int?     // 1-5 satisfaction collected on resolution
+  resolution  String?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  @@index([accountId, status])
+  @@index([status, slaDueAt])
+}
+
+model ApprovalRequest {
+  id          String   @id @default(cuid())
+  // Autonomy-matrix action types (doc Gap 5): send_message, stage_transition,
+  // pricing_exception, proposal, contract_signature, renewal_terms,
+  // expansion_offer, advocacy_publish, data_deletion, credit_issuance, win_back_offer
+  actionType  String
+  requestedBy String?  // agent slug or user
+  entityType  String?
+  entityId    String?
+  payload     String?  // JSON: exactly what is being requested
+  riskLevel   String   @default("medium") // low, medium, high
+  policyRule  String?  // which autonomy-matrix rule required human approval
+  // pending, approved, rejected, expired, executed
+  status      String   @default("pending")
+  decidedBy   String?
+  decidedAt   DateTime?
+  decisionReason String?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  @@index([status, createdAt])
+}
+
+model DecisionLedgerEntry {
+  id          String   @id @default(cuid())
+  metric      String   // which metric triggered the decision
+  threshold   String?  // threshold that was crossed
+  observedValue String?
+  decision    String   // what was decided
+  owner       String?  // accountable human
+  agentAction String?  // what the agent executed
+  humanOverride String?
+  expectedOutcome String?
+  postResult  String?  // filled after the decision plays out
+  accountId   String?
+  // open, succeeded, failed, superseded
+  status      String   @default("open")
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  @@index([metric, createdAt])
 }
 
 model Outreach {

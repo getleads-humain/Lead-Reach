@@ -378,7 +378,11 @@ export async function directWebRead(
       return { success: false, error: 'Invalid URL protocol' };
     }
 
-    const response = await fetchIPv4(url, {
+    // fetchIPv4 uses raw http(s).request, which does NOT follow redirects —
+    // every 301/302 (e.g. deloitte.com/me → www2.deloitte.com/me) failed as
+    // "HTTP 302". Follow up to 5 hops manually, re-validating each Location.
+    let currentUrl = url;
+    let response = await fetchIPv4(currentUrl, {
       method: 'GET',
       headers: {
         'User-Agent': DDG_USER_AGENT,
@@ -387,6 +391,26 @@ export async function directWebRead(
       },
       timeoutMs: 20_000,
     });
+
+    for (let hop = 0; hop < 5; hop++) {
+      if (response.status < 300 || response.status > 399) break;
+      const location = response.headers.get('location');
+      if (!location) break;
+      // Location may be relative — resolve against the current URL
+      const nextUrl = new URL(location, currentUrl).toString();
+      // SSRF guard: stay on http(s)
+      if (!nextUrl.startsWith('http://') && !nextUrl.startsWith('https://')) break;
+      currentUrl = nextUrl;
+      response = await fetchIPv4(currentUrl, {
+        method: 'GET',
+        headers: {
+          'User-Agent': DDG_USER_AGENT,
+          'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+          'Accept-Language': 'en-US,en;q=0.9',
+        },
+        timeoutMs: 20_000,
+      });
+    }
 
     if (!response.ok) {
       return {
@@ -402,7 +426,7 @@ export async function directWebRead(
     return {
       success: true,
       data: {
-        url,
+        url: currentUrl,
         title,
         content: content.slice(0, 50_000), // Cap at 50k chars
         wordCount: content.split(/\s+/).length,

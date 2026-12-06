@@ -69,6 +69,7 @@ const VIEW_LABELS: Record<ViewType, string> = {
   campaigns: 'Campaigns',
   'campaign-detail': 'Campaign',
   leads: 'Leads',
+  lifecycle: 'Lifecycle OS',
   agents: 'Agents',
   outreach: 'Outreach',
   reports: 'Reports',

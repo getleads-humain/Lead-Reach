@@ -25,6 +25,7 @@ import {
   computeDataCompleteness,
   compositeScore,
   getTierForScore,
+  mergeDimensionScores,
   nextStage,
 } from '@/lib/leads/scoring';
 
@@ -87,6 +88,12 @@ export async function POST(
       currentStage: lead.stage,
       currentTier: lead.leadTier,
       currentScore: lead.leadScore,
+      currentDimensionScores: {
+        firmographicScore: lead.firmographicScore ?? null,
+        intentScore: lead.intentScore ?? null,
+        reachabilityScore: lead.reachabilityScore ?? null,
+        strategicScore: lead.strategicScore ?? null,
+      },
       notes: lead.notes,
       outreachHistory: lead.outreach.map(o => ({
         channel: o.channel,
@@ -135,6 +142,7 @@ The four dimensions are the platform's canonical scoring dimensions (data comple
 
 Rules:
 - Use 50 as the neutral midpoint when data is missing — don't default to 0.
+- The lead may already carry dimension scores established by earlier research passes (see CURRENT DIMENSION SCORES in the snapshot). Treat those as the floor: score higher only when you find new positive evidence in the snapshot, and never below the existing value without concrete negative evidence you can cite.
 - Reference specific data points (revenue, industry, employee count, outreach status) in rationales.
 - Make recommendedActions concrete and specific (e.g. "Send LinkedIn connection request to {contact}").
 - Always respond in English.
@@ -171,11 +179,30 @@ Rules:
     // overallScore/tier are rebuilt from the canonical weights — the LLM's
     // own overallScore is advisory only, so scoring can never drift from
     // the stored dimensions.
+    //
+    // MONOTONIC MERGE: a fresh LLM pass may RAISE a dimension (new positive
+    // evidence) but never LOWER one — the LLM sees "Unknown" for unfilled
+    // fields and would otherwise destroy discovery-pipeline scores
+    // (observed: intent 85 → 30 on a fully-researched lead).
     const dims = scoring.dimensions || {};
-    const firmographicScore = clampScore(dims.firmographicScore?.score ?? lead.firmographicScore ?? 40);
-    const intentScore = clampScore(dims.intentScore?.score ?? lead.intentScore ?? 40);
-    const reachabilityScore = clampScore(dims.reachabilityScore?.score ?? lead.reachabilityScore ?? 40);
-    const strategicScore = clampScore(dims.strategicScore?.score ?? lead.strategicScore ?? 40);
+    const merged = mergeDimensionScores(
+      {
+        firmographicScore: lead.firmographicScore,
+        intentScore: lead.intentScore,
+        reachabilityScore: lead.reachabilityScore,
+        strategicScore: lead.strategicScore,
+      },
+      {
+        firmographicScore: clampScore(dims.firmographicScore?.score ?? lead.firmographicScore ?? 40),
+        intentScore: clampScore(dims.intentScore?.score ?? lead.intentScore ?? 40),
+        reachabilityScore: clampScore(dims.reachabilityScore?.score ?? lead.reachabilityScore ?? 40),
+        strategicScore: clampScore(dims.strategicScore?.score ?? lead.strategicScore ?? 40),
+      },
+    );
+    const firmographicScore = merged.firmographicScore;
+    const intentScore = merged.intentScore;
+    const reachabilityScore = merged.reachabilityScore;
+    const strategicScore = merged.strategicScore;
     const dataCompleteness = computeDataCompleteness(lead as unknown as Record<string, unknown>);
 
     const overallScore = compositeScore({
@@ -185,6 +212,12 @@ Rules:
 
     scoring.overallScore = overallScore;
     scoring.tier = tier;
+    // Show the MERGED (persisted) dimension scores in the response so the
+    // UI panel always matches the database.
+    if (dims.firmographicScore) dims.firmographicScore.score = firmographicScore;
+    if (dims.intentScore) dims.intentScore.score = intentScore;
+    if (dims.reachabilityScore) dims.reachabilityScore.score = reachabilityScore;
+    if (dims.strategicScore) dims.strategicScore.score = strategicScore;
 
     // Optionally persist ALL dimension scores + recomputed composite
     if (applyUpdate) {

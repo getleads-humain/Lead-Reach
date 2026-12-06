@@ -35,6 +35,7 @@ import { AIAssistantView } from '@/components/ai-assistant/ai-assistant-view';
 import { ConnectorsView } from '@/components/connectors/connectors-view';
 import { WorkforceView } from '@/components/workforce/workforce-view';
 import { TokenRegistry } from '@/components/tokens/token-registry';
+import { LifecycleView } from '@/components/lifecycle/lifecycle-view';
 import type { ViewType } from '@/lib/types';
 
 export function PlatformView({ view }: { view: ViewType }) {
@@ -47,6 +48,8 @@ export function PlatformView({ view }: { view: ViewType }) {
       return <CampaignDetailView />;
     case 'leads':
       return <LeadsView />;
+    case 'lifecycle':
+      return <LifecycleView />;
     case 'agents':
       return <AgentsView />;
     case 'setter':
