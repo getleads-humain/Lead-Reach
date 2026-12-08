@@ -28,7 +28,7 @@ import { db } from '@/lib/db';
 import { callLLMForJSON, MODEL_PRIMARY } from '@/lib/llm';
 import { exaSearch, webRead } from '@/lib/agent-reach-bridge';
 import { cacheCapabilityResult, getCapabilityResult, invalidateLeadCache } from './cache';
-import { generateCompanyIntelligence, inferIndustryFromName, INDUSTRY_DEAL_SIZES, INDUSTRY_TECH_STACKS, type CompanyIntelligence } from './company-intel';
+import { generateCompanyIntelligence, inferIndustryFromName, INDUSTRY_DEAL_SIZES, type CompanyIntelligence } from './company-intel';
 import {
   FILLABLE_FIELDS,
   sanitizeEnrichmentPayload,
@@ -1216,19 +1216,6 @@ function buildRichBANT(lead: Record<string, any>, industry: string) {
   };
 }
 
-function buildInferredFields(lead: Record<string, any>, industry: string): Record<string, unknown> {
-  // Retained for callers that explicitly want NAME-BASED estimates for
-  // display purposes. NEVER persisted: guessed values make fields
-  // "non-empty" and block real web enrichment.
-  const fields: Record<string, unknown> = {};
-  if (!lead.industry) fields.industry = industry;
-  if (!lead.employeeCount) fields.employeeCount = inferCompanySize(lead.companyName || '', industry);
-  if (!lead.revenueEstimate) fields.revenueEstimate = inferRevenue(lead.employeeCount || fields.employeeCount as string);
-  if (!lead.techStack) fields.techStack = (INDUSTRY_TECH_STACKS[industry] || INDUSTRY_TECH_STACKS['Business Services']).slice(0, 6).join(', ');
-  if (!lead.ownershipType) fields.ownershipType = 'Private';
-  return fields;
-}
-
 function buildRichNextAction(lead: Record<string, any>, industry: string): Record<string, unknown> {
   const companyName = lead.companyName || 'the company';
   const stage = lead.stage || 'new';
@@ -1302,26 +1289,6 @@ function buildRichNextAction(lead: Record<string, any>, industry: string): Recor
   };
 
   return stageActions[stage] || stageActions.new;
-}
-
-function inferCompanySize(companyName: string, industry: string): string {
-  const name = companyName.toLowerCase();
-  if (name.includes('group') || name.includes('holding') || name.includes('corporation')) return '201-500';
-  if (name.includes('international') || name.includes('global')) return '501-1000';
-
-  const sizeByIndustry: Record<string, string> = {
-    'Technology': '51-200', 'Finance': '201-500', 'Healthcare': '201-500',
-    'Manufacturing': '201-500', 'Business Services': '11-50', 'Retail & E-Commerce': '51-200',
-  };
-  return sizeByIndustry[industry] || '11-50';
-}
-
-function inferRevenue(employeeCount: string | null): string {
-  const sizeMap: Record<string, string> = {
-    '1-10': '$1M-$5M', '11-50': '$5M-$25M', '51-200': '$25M-$100M',
-    '201-500': '$100M-$500M', '501-1000': '$500M-$1B', '1001-5000': '$1B-$5B', '5000+': '$5B+',
-  };
-  return sizeMap[employeeCount || '11-50'] || '$5M-$25M';
 }
 
 function intelligenceToMarkdown(intel: CompanyIntelligence, companyName: string): string {
