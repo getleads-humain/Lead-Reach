@@ -25,8 +25,8 @@ import { safeFetchJSON } from '@/lib/utils';
 import { Account360 } from './account-360';
 import { AgentsPanel } from './agents-panel';
 import {
-  Activity, ArrowLeftRight, BarChart3, Building2, CalendarClock, CheckCircle2, FileText,
-  HeartPulse, Loader2, Mail, Plus, RefreshCw, Scale, ShieldCheck, Target, TrendingUp, Users, XCircle,
+  Activity, ArrowLeftRight, BarChart3, Building2, CalendarClock, CheckCircle2,
+  HeartPulse, Loader2, Mail, Plus, RefreshCw, ShieldCheck, Target, TrendingUp, Users, XCircle,
 } from 'lucide-react';
 
 // ── Shared shapes ────────────────────────────────────────────────────────
