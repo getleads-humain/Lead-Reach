@@ -1584,3 +1584,16 @@ Stage Summary:
 - Every capability written in the Google Doc now runs as a real, working feature: the decision ledger is reviewable AND closeable, the opportunity pipeline is a real funnel with forecast and honest loss capture, contracts live through renewal/expiry with MRR reconciliation against signed values, product usage can be streamed in from real instrumentation, health sweeps/renewal scans/stall detection run on a schedule, external research moves health, replies are classified deterministically, machine endpoints are key-gated, and churn/opt-out keep the lead graph and suppression ledger in exact agreement
 - Fixed a pre-existing autonomy-matrix bug where approved transitions could never execute (they re-queued themselves forever)
 - 13 agents × 35 actions, 16 API routes, 9 UI tabs, 6 engines — all event-sourced, explainable, human-gated
+
+---
+Task ID: 31 (continuation — final status)
+Agent: Main Agent (Z.ai)
+Task: Push verification + CodeQL alert hygiene
+
+Work Log:
+- PUSHED: b578758 (feat: 10 gaps closed, 47/47 e2e) → 14e01a0 → 5eac96a (CodeQL #534 unused NextRequest import + #535 dead buildInferredFields/inferCompanySize/inferRevenue name-guess helpers removed — Task 29 anti-invention policy upheld) → b34e431 (CodeQL #536 unused FileText/Scale icon imports removed).
+- GITHUB FINAL STATE (b34e431 = origin/main): CI success, CodeQL success, Pages success; Dependabot 0 open, Secret Scanning 0 open. Alerts #534/#535 confirmed fixed; #536 fix verified in the remote file at HEAD (alert state transition lagging on GitHub's side — a fresh analysis cycle confirms).
+- All gates re-verified after every fix: tsc 191/191, lint 119/119, build green.
+
+Stage Summary:
+- Revenue Lifecycle OS complete per the Google Doc: every audited gap is now a real, working, e2e-verified capability; security panels clean; repo fully green.
