@@ -63,11 +63,24 @@ import {
   Circle,
   Wrench,
   Shield,
+  Gauge,
   FolderOpen,
 } from 'lucide-react';
 import { MissionControl } from './mission-control';
 
 // ─── Data Types ────────────────────────────────────────────────────────────────
+
+/** Real-time performance telemetry (24h rolling window) from /api/workforce/health. */
+interface AgentPerformanceData {
+  score: number;
+  successRate24h: number;
+  p50DurationMs: number | null;
+  p95DurationMs: number | null;
+  throughput24h: number;
+  utilization: number;
+  freshnessMin: number | null;
+  tokensUsed24h: number;
+}
 
 interface WorkforceAgentData {
   id: string;
@@ -100,6 +113,8 @@ interface WorkforceAgentData {
   totalTokensUsed: number;
   successRate: number;
   lastActiveAt: string | null;
+  /** Live performance metrics merged from the health endpoint (optional until first poll). */
+  performance?: AgentPerformanceData;
   _count?: { tasks: number; sessions: number; documents: number };
 }
 
@@ -123,7 +138,7 @@ interface FeedEntry {
   agentColor: string;
   department: string;
   action: string;
-  status: 'running' | 'completed' | 'failed';
+  status: 'running' | 'completed' | 'failed' | 'blocked';
 }
 
 interface ActionLoading {
@@ -199,6 +214,20 @@ function healthLabel(score: number): string {
   return 'Critical';
 }
 
+function performanceColor(score: number): string {
+  if (score > 80) return '#06B6D4';
+  if (score > 60) return '#3B82F6';
+  if (score > 40) return '#F59E0B';
+  return '#EF4444';
+}
+
+function performanceLabel(score: number): string {
+  if (score > 80) return 'Optimal';
+  if (score > 60) return 'Good';
+  if (score > 40) return 'Watch';
+  return 'Poor';
+}
+
 function statusDotColor(status: string): string {
   switch (status) {
     case 'active':
@@ -268,15 +297,21 @@ export function WorkforceDashboard({
       (a) => a.status === 'active' || a.status === 'busy'
     ).length;
     const totalCompleted = agents.reduce((s, a) => s + a.tasksCompleted, 0);
+    // successRate is stored as a 0-1 float — normalize to percent for display.
     const avgSuccessRate =
       totalAgents > 0
-        ? agents.reduce((s, a) => s + a.successRate, 0) / totalAgents
+        ? (agents.reduce((s, a) => s + a.successRate, 0) / totalAgents) * 100
         : 0;
     const totalTokens = agents.reduce((s, a) => s + a.totalTokensUsed, 0);
     const avgHealth =
       totalAgents > 0
         ? agents.reduce((s, a) => s + a.healthScore, 0) / totalAgents
         : 0;
+    const perfAgents = agents.filter((a) => typeof a.performance?.score === 'number');
+    const avgPerformance =
+      perfAgents.length > 0
+        ? perfAgents.reduce((s, a) => s + (a.performance?.score ?? 0), 0) / perfAgents.length
+        : null;
     const totalInProgress = agents.reduce((s, a) => s + a.tasksInProgress, 0);
     const totalFailed = agents.reduce((s, a) => s + a.tasksFailed, 0);
     return {
@@ -286,6 +321,7 @@ export function WorkforceDashboard({
       avgSuccessRate,
       totalTokens,
       avgHealth,
+      avgPerformance,
       totalInProgress,
       totalFailed,
     };
@@ -305,17 +341,23 @@ export function WorkforceDashboard({
         map.set(a.department, { name: a.department, agents: [a] });
       }
     });
-    return Array.from(map.values()).map((d) => ({
-      name: d.name,
-      agentCount: d.agents.length,
-      avgHealth:
-        d.agents.reduce((s, a) => s + a.healthScore, 0) / d.agents.length,
-      totalTasks: d.agents.reduce(
-        (s, a) => s + a.tasksCompleted + a.tasksInProgress,
-        0
-      ),
-      color: departmentColor(d.name),
-    }));
+    return Array.from(map.values()).map((d) => {
+      const perfAgents = d.agents.filter((a) => typeof a.performance?.score === 'number');
+      return {
+        name: d.name,
+        agentCount: d.agents.length,
+        avgHealth:
+          d.agents.reduce((s, a) => s + a.healthScore, 0) / d.agents.length,
+        avgPerformance: perfAgents.length > 0
+          ? perfAgents.reduce((s, a) => s + (a.performance?.score ?? 0), 0) / perfAgents.length
+          : null,
+        totalTasks: d.agents.reduce(
+          (s, a) => s + a.tasksCompleted + a.tasksInProgress,
+          0
+        ),
+        color: departmentColor(d.name),
+      };
+    });
   }, [agents]);
 
   // ── Task status for current agents ──
@@ -470,7 +512,7 @@ export function WorkforceDashboard({
         <MissionControl />
 
         {/* ─── 2. Global Metrics Bar ─── */}
-        <section className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5 lg:gap-4">
+        <section className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6 lg:gap-4">
           {/* Total Agents */}
           <Card className="border-border bg-card shadow-none">
             <CardContent className="p-4">
@@ -568,7 +610,7 @@ export function WorkforceDashboard({
           </Card>
 
           {/* Avg Health */}
-          <Card className="col-span-2 border-border bg-card shadow-none sm:col-span-1">
+          <Card className="border-border bg-card shadow-none">
             <CardContent className="p-4">
               <div className="flex items-center justify-between">
                 <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-rose-500/15">
@@ -595,12 +637,56 @@ export function WorkforceDashboard({
                     /100
                   </span>
                 </p>
+                <p className="mt-0.5 text-xs text-foreground/50">Avg health</p>
                 <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-secondary">
                   <div
                     className="h-full rounded-full transition-all duration-500"
                     style={{
                       width: `${metrics.avgHealth}%`,
                       backgroundColor: healthColor(metrics.avgHealth),
+                    }}
+                  />
+                </div>
+              </div>
+            </CardContent>
+          </Card>
+
+          {/* Avg Performance (real-time, 24h window) */}
+          <Card className="border-border bg-card shadow-none">
+            <CardContent className="p-4">
+              <div className="flex items-center justify-between">
+                <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-cyan-500/15">
+                  <Gauge className="h-4 w-4 text-cyan-400" />
+                </div>
+                <div className="flex items-center gap-0.5 text-xs text-cyan-400">
+                  <span className="relative flex h-1.5 w-1.5">
+                    <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-cyan-400 opacity-75" />
+                    <span className="relative inline-flex h-1.5 w-1.5 rounded-full bg-cyan-400" />
+                  </span>
+                  <span>Live</span>
+                </div>
+              </div>
+              <div className="mt-3">
+                <p className="text-2xl font-bold text-foreground">
+                  {metrics.avgPerformance !== null
+                    ? metrics.avgPerformance.toFixed(0)
+                    : '--'}
+                  <span className="text-sm font-normal text-foreground/40">
+                    /100
+                  </span>
+                </p>
+                <p className="mt-0.5 text-xs text-foreground/50">
+                  Avg performance · 24h
+                </p>
+                <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-secondary">
+                  <div
+                    className="h-full rounded-full transition-all duration-500"
+                    style={{
+                      width: `${metrics.avgPerformance !== null ? metrics.avgPerformance : 0}%`,
+                      backgroundColor:
+                        metrics.avgPerformance !== null
+                          ? performanceColor(metrics.avgPerformance)
+                          : '#6B7280',
                     }}
                   />
                 </div>
@@ -673,6 +759,12 @@ export function WorkforceDashboard({
                             <span className="inline-flex items-center gap-1 text-[11px] text-red-400">
                               <XCircle className="h-3 w-3" />
                               failed
+                            </span>
+                          )}
+                          {entry.status === 'blocked' && (
+                            <span className="inline-flex items-center gap-1 text-[11px] text-amber-400">
+                              <Pause className="h-3 w-3" />
+                              blocked
                             </span>
                           )}
                         </span>
@@ -834,6 +926,34 @@ export function WorkforceDashboard({
                             style={{
                               width: `${agent.healthScore}%`,
                               backgroundColor: hColor,
+                            }}
+                          />
+                        </div>
+                      </div>
+
+                      {/* Real-time performance bar (24h window) */}
+                      <div className="mt-2">
+                        <div className="flex items-center justify-between text-[11px]">
+                          <span className="text-foreground/40">Performance</span>
+                          {agent.performance ? (
+                            <span
+                              className="font-medium"
+                              style={{ color: performanceColor(agent.performance.score) }}
+                            >
+                              {agent.performance.score} - {performanceLabel(agent.performance.score)}
+                            </span>
+                          ) : (
+                            <span className="text-foreground/30">measuring…</span>
+                          )}
+                        </div>
+                        <div className="mt-1 h-1.5 w-full overflow-hidden rounded-full bg-secondary">
+                          <div
+                            className="h-full rounded-full transition-all duration-500"
+                            style={{
+                              width: `${agent.performance?.score ?? 0}%`,
+                              backgroundColor: agent.performance
+                                ? performanceColor(agent.performance.score)
+                                : '#6B7280',
                             }}
                           />
                         </div>
@@ -1076,6 +1196,22 @@ export function WorkforceDashboard({
                         </span>
                       </div>
                       <div className="flex items-center justify-between text-[11px]">
+                        <span className="text-foreground/40">Avg Performance</span>
+                        <span
+                          className="font-medium"
+                          style={{
+                            color:
+                              dept.avgPerformance !== null
+                                ? performanceColor(dept.avgPerformance)
+                                : '#6B7280',
+                          }}
+                        >
+                          {dept.avgPerformance !== null
+                            ? dept.avgPerformance.toFixed(0)
+                            : '--'}
+                        </span>
+                      </div>
+                      <div className="flex items-center justify-between text-[11px]">
                         <span className="text-foreground/40">Total Tasks</span>
                         <span className="font-medium text-foreground/70">
                           {formatNumber(dept.totalTasks)}
@@ -1124,6 +1260,15 @@ function TaskStatusBadge({ status }: { status: string }) {
           className="border-0 bg-red-500/15 px-2 py-0.5 text-[10px] font-medium text-red-400"
         >
           failed
+        </Badge>
+      );
+    case 'blocked':
+      return (
+        <Badge
+          variant="secondary"
+          className="border-0 bg-amber-500/15 px-2 py-0.5 text-[10px] font-medium text-amber-400"
+        >
+          blocked
         </Badge>
       );
     case 'pending':

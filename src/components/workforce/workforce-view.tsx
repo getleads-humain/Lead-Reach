@@ -30,7 +30,35 @@ interface WorkforceAgentData {
   scheduleType: string; maxConcurrentTasks: number; priority: string;
   tasksCompleted: number; tasksInProgress: number; tasksFailed: number;
   totalTokensUsed: number; successRate: number; lastActiveAt: string | null;
+  performance?: AgentPerformanceData;
   _count?: { tasks: number; sessions: number; documents: number };
+}
+
+/** Real-time performance telemetry (24h rolling window) from /api/workforce/health. */
+interface AgentPerformanceData {
+  score: number;
+  successRate24h: number;
+  p50DurationMs: number | null;
+  p95DurationMs: number | null;
+  throughput24h: number;
+  utilization: number;
+  freshnessMin: number | null;
+  tokensUsed24h: number;
+}
+
+interface HealthOverviewData {
+  avgHealthScore: number;
+  avgPerformance: number;
+  fleetSuccessRate24h: number;
+  throughput24h: number;
+  p95DurationMs: number | null;
+  computedAt: string;
+  agents: Array<{
+    slug: string;
+    healthScore: number;
+    health: string;
+    performance: AgentPerformanceData;
+  }>;
 }
 
 interface TaskData {
@@ -66,7 +94,7 @@ export function WorkforceView() {
       agentColor: string;
       department: string;
       action: string;
-      status: 'running' | 'completed' | 'failed';
+      status: 'running' | 'completed' | 'failed' | 'blocked';
     }>
   >([]);
 
@@ -78,10 +106,13 @@ export function WorkforceView() {
   const fetchData = useCallback(async () => {
     try {
       setError(null);
-      // Use the new global tasks endpoint to avoid N+1 requests
-      const [agentsRes, tasksRes] = await Promise.all([
+      // Use the new global tasks endpoint to avoid N+1 requests.
+      // /api/workforce/health is fetched in parallel so every agent card
+      // carries LIVE health + real-time performance metrics.
+      const [agentsRes, tasksRes, healthRes] = await Promise.all([
         fetch('/api/workforce'),
         safeFetchJSON<{ tasks: TaskData[] }>('/api/workforce/tasks?limit=50'),
+        safeFetchJSON<HealthOverviewData>('/api/workforce/health'),
       ]);
 
       if (!agentsRes.ok) throw new Error('Failed to fetch agents');
@@ -92,7 +123,24 @@ export function WorkforceView() {
           new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
       );
 
-      setAgents(agentsData.agents || []);
+      // Merge live health/performance telemetry into the agent cards by slug.
+      const liveBySlug = new Map(
+        (healthRes.agents || []).map((h) => [h.slug, h])
+      );
+      const mergedAgents: WorkforceAgentData[] = (agentsData.agents || []).map(
+        (a: WorkforceAgentData) => {
+          const live = liveBySlug.get(a.slug);
+          if (!live) return a;
+          return {
+            ...a,
+            healthScore: live.healthScore,
+            health: live.health,
+            performance: live.performance,
+          };
+        }
+      );
+
+      setAgents(mergedAgents);
       setTasks(allTasks);
     } catch (err) {
       console.error('[WorkforceView] Fetch error:', err);
@@ -106,12 +154,15 @@ export function WorkforceView() {
     fetchData();
   }, [fetchData]);
 
-  // ── Poll for new tasks every 15s to keep the feed fresh ─────────────
+  // ── Poll for new tasks + live agent metrics every 15s ─────────────
 
   useEffect(() => {
     if (agents.length === 0) return;
 
     const timer = setInterval(async () => {
+      // Refresh live health/performance bars (cheap, computed fresh server-side)
+      fetchData().catch(() => { /* silent */ });
+
       try {
         const since = lastPollRef.current.toISOString();
         lastPollRef.current = new Date();
@@ -135,6 +186,8 @@ export function WorkforceView() {
                 ? ('completed' as const)
                 : t.status === 'failed'
                 ? ('failed' as const)
+                : t.status === 'blocked'
+                ? ('blocked' as const)
                 : ('running' as const),
           }));
 
@@ -156,7 +209,7 @@ export function WorkforceView() {
     }, 15000);
 
     return () => clearInterval(timer);
-  }, [agents.length]);
+  }, [agents.length, fetchData]);
 
   // ── Seed agents if none exist (one-shot, never auto-loop) ──────────
 
@@ -195,7 +248,7 @@ export function WorkforceView() {
     agentColor: string,
     department: string,
     action: string,
-    status: 'running' | 'completed' | 'failed'
+    status: 'running' | 'completed' | 'failed' | 'blocked'
   ) {
     const entry = {
       id: `manual-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,

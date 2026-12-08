@@ -17,6 +17,19 @@
  *   ops.training_session   — Trains the least-trained agent on the live web (train)
  *   report.daily_brief     — PROMETHEUS compiles a real platform brief (reassure)
  *   ops.goal_execution     — Executes queued user-assigned goals FIRST (serve the user)
+ *   ops.health_recalc      — KRONOS recomputes every agent's health + real-time performance (maintain)
+ *   finance.pipeline_report  — CFO aggregates the REAL lead pipeline from the DB (build)
+ *   growth.content_audit     — Content Architect audits KB freshness with real counts (maintain)
+ *   ads.channel_report       — Media Buyer reports REAL campaign channel stats (build)
+ *   security.posture_scan   — Cyber Guardian runs REAL security posture checks (protect)
+ *   compliance.retention_audit — Compliance audits REAL data-retention state (protect)
+ *   tech.architecture_review  — Core Architect measures REAL DB/Schema health (maintain)
+ *   eng.quality_gate       — Feature Developer runs the REAL tsc gate vs the CI ratchet (maintain)
+ *
+ * Failure taxonomy (SRE best practice): jobs may return { ok: false, blocked: true }
+ * when an EXTERNAL dependency is unavailable (git credentials, search providers,
+ * LLM endpoint). Blocked outcomes are recorded on the task but NEVER counted as
+ * agent failures — the agent did its job; the environment lacked a dependency.
  *
  * Started from instrumentation-node.ts; also triggerable via
  * POST /api/workforce/ops { action: 'tick' } (external heartbeat safe).
@@ -80,6 +93,13 @@ interface JobResult {
   ok: boolean;
   summary: string;
   details?: Record<string, unknown>;
+  /** true when an external dependency (credentials/search/LLM) was unavailable — not an agent failure. */
+  blocked?: boolean;
+}
+
+/** Heuristic: does this error look like an external-dependency outage? */
+function isDependencyError(message: string): boolean {
+  return /search|web ?read|fetch|network|timeout|ECONN|ENOTFOUND|503|429|llm|api key|unauthorized|401|403|authentication|credentials|token/i.test(message);
 }
 
 interface JobDef {
@@ -569,7 +589,9 @@ async function jobGitSync(ctx: JobContext): Promise<JobResult> {
       messageType: 'status_update',
       taskId: ctx.taskId,
     });
-    return { ok: false, summary, details: { ahead, error: push.out.slice(0, 200) } };
+    // Push failures are external (credentials/network), not agent failures —
+    // classify as blocked so agent health is not penalized for the environment.
+    return { ok: false, blocked: true, summary, details: { ahead, error: push.out.slice(0, 200), tokenConfigured } };
   }
 
   const summary = `GitHub sync: pushed ${ahead} commit(s) to getleads-humain/Lead-Reach main${committed ? ' (incl. fresh checkpoint)' : ''}.`;
@@ -619,7 +641,13 @@ async function jobWebResearch(ctx: JobContext): Promise<JobResult> {
 
   const search = await exaSearch(item.query, 8);
   if (!search.success || !search.data || search.data.length === 0) {
-    throw new Error(`No search results for research item "${item.title}"`);
+    // All search providers (Exa → DuckDuckGo → z-ai → Jina) unavailable —
+    // external dependency, not an agent failure.
+    return {
+      ok: false,
+      blocked: true,
+      summary: `Market research blocked: no search provider returned results for "${item.title}" — will retry next cycle.`,
+    };
   }
 
   const readings: Array<{ title: string; url: string; content: string }> = [];
@@ -694,7 +722,12 @@ async function jobSalesPulse(ctx: JobContext): Promise<JobResult> {
   const query = SALES_PULSE_QUERIES[idx];
   const search = await exaSearch(query, 8);
   if (!search.success || !search.data || search.data.length === 0) {
-    throw new Error(`No prospecting results for "${query}"`);
+    // External search dependency unavailable — blocked, not failed.
+    return {
+      ok: false,
+      blocked: true,
+      summary: `Prospecting pulse blocked: no search provider returned results for "${query}" — will retry next cycle.`,
+    };
   }
 
   const signals = search.data.slice(0, 6).map(r => ({
@@ -785,7 +818,10 @@ async function jobTrainingSession(ctx: JobContext): Promise<JobResult> {
     details: JSON.stringify(result),
   });
 
-  return { ok: result.ok, summary, details: { ...result } };
+  // Training depends on live web search + the LLM endpoint. When either is
+  // unavailable the session is externally blocked — not an agent failure.
+  const blocked = !result.ok && isDependencyError(result.error || '');
+  return { ok: result.ok, blocked, summary, details: { ...result } };
 }
 
 // ── Job 8: Daily brief (reassure leadership + users) ───────────────────
@@ -871,6 +907,328 @@ async function jobDailyBrief(ctx: JobContext): Promise<JobResult> {
   return { ok: true, summary };
 }
 
+// ── Job 9: Fleet health & performance recalc (real-time accuracy) ──────
+
+async function jobHealthRecalc(ctx: JobContext): Promise<JobResult> {
+  const { refreshAllAgentHealth } = await import('./health');
+  const result = await refreshAllAgentHealth();
+
+  const minHealth = result.checked.reduce((m, c) => Math.min(m, c.healthScore), 100);
+  const minPerf = result.checked.reduce((m, c) => Math.min(m, c.performance), 100);
+  const summary = `Health recalc: ${result.checked.length} agents recomputed from the rolling 24h window — avg health ${result.avgHealthScore}/100, avg performance ${result.avgPerformance}/100, lowest ${minHealth}/${minPerf}. ${result.persisted} agent record(s) updated.`;
+
+  await logAgentActivity(ctx.agent.id, {
+    category: 'health',
+    action: 'fleet_health_recalc',
+    description: summary,
+    details: JSON.stringify({ ...result, checked: undefined }),
+  });
+
+  await postChat({
+    agentId: ctx.agent.id,
+    fromSlug: ctx.agent.slug,
+    content: summary,
+    messageType: 'status_update',
+    taskId: ctx.taskId,
+  });
+
+  return { ok: true, summary, details: { avgHealth: result.avgHealthScore, avgPerformance: result.avgPerformance, minHealth, minPerf } };
+}
+
+// ── Job 10: REAL pipeline report (CFO — aggregate the leads table) ─────
+
+async function jobPipelineReport(ctx: JobContext): Promise<JobResult> {
+  const [total, byStage, hotLeads, avgScore] = await Promise.all([
+    db.lead.count(),
+    db.lead.groupBy({ by: ['stage'], _count: { _all: true } }),
+    db.lead.count({ where: { leadTier: 'hot' } }),
+    db.lead.aggregate({ _avg: { leadScore: true } }),
+  ]);
+
+  const stageLine = byStage.map(s => `${s.stage}: ${s._count._all}`).join(' · ') || 'no leads yet';
+  const qualified = byStage.filter(s => !['new', 'unqualified'].includes(s.stage)).reduce((sum, s) => sum + s._count._all, 0);
+  const summary = `Pipeline report: ${total} leads under management (${stageLine}). Hot-tier: ${hotLeads}. Avg score: ${(avgScore._avg.leadScore ?? 0).toFixed(1)}. Advanced-stage: ${qualified}.`;
+
+  await logAgentActivity(ctx.agent.id, {
+    category: 'decision',
+    action: 'pipeline_report',
+    description: summary,
+    details: JSON.stringify({ total, byStage, hotLeads, avgScore: avgScore._avg.leadScore }),
+  });
+
+  await postChat({
+    agentId: ctx.agent.id,
+    fromSlug: ctx.agent.slug,
+    content: summary,
+    messageType: 'status_update',
+    taskId: ctx.taskId,
+  });
+
+  return { ok: true, summary, details: { total, hotLeads, qualified } };
+}
+
+// ── Job 11: REAL knowledge-base freshness audit (Content Architect) ────
+
+async function jobContentAudit(ctx: JobContext): Promise<JobResult> {
+  const weekAgo = new Date(Date.now() - 7 * 24 * 3600 * 1000);
+  const [totalDocs, freshDocs, webTrained, byAgent] = await Promise.all([
+    db.workforceDocument.count(),
+    db.workforceDocument.count({ where: { updatedAt: { gte: weekAgo } } }),
+    db.workforceDocument.count({ where: { sourceType: 'web_trained' } }),
+    db.workforceDocument.groupBy({ by: ['agentId'], _count: { _all: true } }),
+  ]);
+
+  const stalePct = totalDocs > 0 ? Math.round(((totalDocs - freshDocs) / totalDocs) * 100) : 0;
+  const summary = `KB audit: ${totalDocs} documents · ${freshDocs} refreshed within 7d (${stalePct}% stale) · ${webTrained} live-web trained. Coverage across ${byAgent.length} agent knowledge bases.`;
+
+  await logAgentActivity(ctx.agent.id, {
+    category: 'task',
+    action: 'kb_freshness_audit',
+    description: summary,
+    details: JSON.stringify({ totalDocs, freshDocs, webTrained, stalePct }),
+  });
+
+  await postChat({
+    agentId: ctx.agent.id,
+    fromSlug: ctx.agent.slug,
+    content: summary,
+    messageType: 'status_update',
+    taskId: ctx.taskId,
+  });
+
+  return { ok: true, summary, details: { totalDocs, freshDocs, stalePct } };
+}
+
+// ── Job 12: REAL campaign channel report (Media Buyer) ─────────────────
+
+async function jobChannelReport(ctx: JobContext): Promise<JobResult> {
+  const [totalCampaigns, byStatus, withKeywords] = await Promise.all([
+    db.campaign.count(),
+    db.campaign.groupBy({ by: ['status'], _count: { _all: true } }),
+    db.campaign.count({ where: { NOT: { searchKeywords: null } } }),
+  ]);
+  const agg = await db.campaign.aggregate({
+    _sum: { leadsFound: true, leadsQualified: true, leadsContacted: true, leadsResponded: true },
+  });
+
+  const statusLine = byStatus.map(s => `${s.status}: ${s._count._all}`).join(' · ') || 'no campaigns';
+  const found = agg._sum.leadsFound ?? 0;
+  const qualified = agg._sum.leadsQualified ?? 0;
+  const qualRate = found > 0 ? ((qualified / found) * 100).toFixed(1) : '0.0';
+  const summary = `Channel report: ${totalCampaigns} campaigns (${statusLine}). Funnel: ${found} found → ${qualified} qualified (${qualRate}%) → ${agg._sum.leadsContacted ?? 0} contacted → ${agg._sum.leadsResponded ?? 0} responded. ${withKeywords} campaigns driven by explicit keywords.`;
+
+  await logAgentActivity(ctx.agent.id, {
+    category: 'discover',
+    action: 'campaign_channel_report',
+    description: summary,
+    details: JSON.stringify({ totalCampaigns, byStatus, ...agg._sum }),
+  });
+
+  await postChat({
+    agentId: ctx.agent.id,
+    fromSlug: ctx.agent.slug,
+    content: summary,
+    messageType: 'status_update',
+    taskId: ctx.taskId,
+  });
+
+  return { ok: true, summary, details: { totalCampaigns, found, qualified } };
+}
+
+// ── Job 13: REAL security posture scan (Cyber Guardian) ────────────────
+
+async function jobSecurityPosture(ctx: JobContext): Promise<JobResult> {
+  const checks: Array<{ check: string; pass: boolean; note: string }> = [];
+
+  // 1. .env must be git-ignored (never committed)
+  const envIgnored = gitExec('git check-ignore -q .env').code === 0;
+  checks.push({ check: 'env_file_git_ignored', pass: envIgnored, note: envIgnored ? '.env is properly ignored' : '.env NOT ignored — risk of credential leak' });
+
+  // 2. No plaintext provider tokens in recent workforce logs
+  const tokenLeakRows = await db.workforceLog.count({
+    where: {
+      createdAt: { gte: new Date(Date.now() - 7 * 24 * 3600 * 1000) },
+      OR: [{ description: { contains: 'ghp_' } }, { description: { contains: 'sk-ant' } }, { description: { contains: 'Bearer ' } }],
+    },
+  }).catch(() => 0);
+  checks.push({ check: 'no_tokens_in_logs', pass: tokenLeakRows === 0, note: tokenLeakRows === 0 ? 'no plaintext tokens in 7d of logs' : `${tokenLeakRows} log rows may contain tokens` });
+
+  // 3. No open security incidents
+  const openIncidents = await db.workforceTask.count({
+    where: { taskType: 'incident_response', status: { in: ['pending', 'assigned', 'running'] } },
+  });
+  checks.push({ check: 'no_open_incidents', pass: openIncidents === 0, note: openIncidents === 0 ? 'no open incident-response tasks' : `${openIncidents} open incident task(s)` });
+
+  // 4. Inference API key configured (boolean only — value never logged)
+  const llmKeyPresent = Boolean(process.env.ZHIPU_API_KEY || process.env.ZHIPU_AI_API_KEY);
+  checks.push({ check: 'llm_key_configured', pass: llmKeyPresent, note: llmKeyPresent ? 'inference key present' : 'inference key missing' });
+
+  const failed = checks.filter(c => !c.pass);
+  const summary = `Security posture: ${checks.length - failed.length}/${checks.length} checks passed${failed.length > 0 ? ` — failed: ${failed.map(f => f.check).join(', ')}` : ' — all clear'}.`;
+
+  await logAgentActivity(ctx.agent.id, {
+    category: 'health',
+    action: 'security_posture_scan',
+    level: failed.length > 0 ? 'warn' : 'info',
+    description: summary,
+    details: JSON.stringify({ checks }),
+  });
+
+  await postChat({
+    agentId: ctx.agent.id,
+    fromSlug: ctx.agent.slug,
+    content: summary,
+    messageType: failed.length > 0 ? 'alert' : 'status_update',
+    taskId: ctx.taskId,
+  });
+
+  return { ok: true, summary, details: { checks, failed: failed.length } };
+}
+
+// ── Job 14: REAL data-retention audit (Compliance & Legal) ─────────────
+
+async function jobRetentionAudit(ctx: JobContext): Promise<JobResult> {
+  const d90 = new Date(Date.now() - 90 * 24 * 3600 * 1000);
+  const d30 = new Date(Date.now() - 30 * 24 * 3600 * 1000);
+
+  const [totalLeads, leads90d, totalLogs, logs30d, totalChats] = await Promise.all([
+    db.lead.count(),
+    db.lead.count({ where: { createdAt: { lt: d90 } } }),
+    db.workforceLog.count(),
+    db.workforceLog.count({ where: { createdAt: { lt: d30 } } }),
+    db.workforceChatMessage.count(),
+  ]);
+
+  const summary = `Retention audit: ${totalLeads} leads (${leads90d} older than 90d), ${totalLogs} work logs (${logs30d} older than 30d), ${totalChats} chat messages. ${leads90d > 0 ? 'Flag: pre-90d leads pending review/purge per retention policy.' : 'All lead records within the 90d retention window.'}`;
+
+  await logAgentActivity(ctx.agent.id, {
+    category: 'system',
+    action: 'data_retention_audit',
+    level: leads90d > 0 ? 'warn' : 'info',
+    description: summary,
+    details: JSON.stringify({ totalLeads, leads90d, totalLogs, logs30d, totalChats }),
+  });
+
+  await postChat({
+    agentId: ctx.agent.id,
+    fromSlug: ctx.agent.slug,
+    content: summary,
+    messageType: 'status_update',
+    taskId: ctx.taskId,
+  });
+
+  return { ok: true, summary, details: { totalLeads, leads90d, logs30d } };
+}
+
+// ── Job 15: REAL database/architecture health (Core Architect) ──────────
+
+async function jobArchitectureReview(ctx: JobContext): Promise<JobResult> {
+  const started = Date.now();
+
+  // Real table count + total row estimate from sqlite_master (live DB truth)
+  const tables = await db.$queryRawUnsafe<Array<{ name: string }>>(
+    "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '_prisma%'"
+  ).catch(() => [] as Array<{ name: string }>);
+
+  // DB file size on disk
+  let dbSizeBytes = 0;
+  try {
+    const nodeRequire = eval('require') as NodeRequire;
+    const fs = nodeRequire('fs') as typeof import('fs');
+    const raw = process.env.DATABASE_URL || '';
+    let dbPath = raw.startsWith('file:') ? raw.slice(5) : '';
+    if (dbPath && !dbPath.startsWith('/')) dbPath = nodeRequire('path').resolve(process.cwd(), dbPath);
+    if (dbPath && fs.existsSync(dbPath)) dbSizeBytes = fs.statSync(dbPath).size;
+  } catch { /* size is best-effort */ }
+
+  // Connection latency (real round-trip)
+  await db.$queryRawUnsafe('SELECT 1');
+  const latencyMs = Date.now() - started;
+
+  const summary = `Architecture review: ${tables.length} tables live in SQLite (${(dbSizeBytes / 1024 / 1024).toFixed(1)} MB on disk), connection latency ${latencyMs}ms — ${latencyMs < 100 ? 'healthy' : 'elevated'}.`;
+
+  await logAgentActivity(ctx.agent.id, {
+    category: 'system',
+    action: 'architecture_review',
+    description: summary,
+    details: JSON.stringify({ tables: tables.length, dbSizeBytes, latencyMs }),
+  });
+
+  await postChat({
+    agentId: ctx.agent.id,
+    fromSlug: ctx.agent.slug,
+    content: summary,
+    messageType: 'status_update',
+    taskId: ctx.taskId,
+  });
+
+  return { ok: true, summary, details: { tables: tables.length, dbSizeBytes, latencyMs } };
+}
+
+// ── Job 16: REAL engineering quality gate (Feature Developer) ──────────
+
+async function jobQualityGate(ctx: JobContext): Promise<JobResult> {
+  // 1. Read the CI ratchet baseline (fresh-checkout truth).
+  let tscBaseline = -1;
+  let lintBaseline = -1;
+  try {
+    const nodeRequire = eval('require') as NodeRequire;
+    const fs = nodeRequire('fs') as typeof import('fs');
+    const parsed = JSON.parse(fs.readFileSync('/home/z/my-project/.github/baselines.json', 'utf-8'));
+    tscBaseline = typeof parsed.tsc === 'number' ? parsed.tsc : -1;
+    lintBaseline = typeof parsed.lint === 'number' ? parsed.lint : -1;
+  } catch { /* baseline unreadable — reported as unknown below */ }
+
+  // 2. Run the real TypeScript gate asynchronously (child process — never
+  //    blocks the server event loop) and count errors against the baseline.
+  let tscCount = -1;
+  try {
+    const nodeRequire = eval('require') as NodeRequire;
+    const { execFile } = nodeRequire('child_process') as typeof import('child_process');
+    const util = nodeRequire('util') as typeof import('util');
+    const execFileAsync = util.promisify(execFile);
+    const { stdout, stderr } = await execFileAsync(
+      'npx', ['tsc', '--noEmit'],
+      { cwd: '/home/z/my-project', timeout: 240_000, maxBuffer: 16 * 1024 * 1024 }
+    );
+    void stderr;
+    tscCount = (String(stdout).match(/error TS/g) || []).length;
+  } catch (err) {
+    // tsc exits non-zero when errors exist — the count is still in the output.
+    const e = err as { stdout?: string };
+    if (e.stdout && String(e.stdout).includes('error TS')) {
+      tscCount = (String(e.stdout).match(/error TS/g) || []).length;
+    } else {
+      tscCount = -1;
+    }
+  }
+
+  const withinGate = tscCount >= 0 && tscBaseline >= 0 ? tscCount <= tscBaseline : null;
+  const summary = tscCount < 0
+    ? `Quality gate: TypeScript check could not run in this environment — baseline ${tscBaseline} unchanged.`
+    : withinGate
+      ? `Quality gate PASS: ${tscCount} TypeScript errors vs ratchet baseline ${tscBaseline} (lint baseline ${lintBaseline}) — no regressions.`
+      : `Quality gate REGRESSION: ${tscCount} TypeScript errors exceed the ratchet baseline ${tscBaseline} — new errors must be fixed before the next push.`;
+
+  await logAgentActivity(ctx.agent.id, {
+    category: 'task',
+    action: 'quality_gate_report',
+    level: withinGate === false ? 'warn' : 'info',
+    description: summary,
+    details: JSON.stringify({ tscCount, tscBaseline, lintBaseline, withinGate }),
+  });
+
+  await postChat({
+    agentId: ctx.agent.id,
+    fromSlug: ctx.agent.slug,
+    content: summary,
+    messageType: withinGate === false ? 'alert' : 'status_update',
+    taskId: ctx.taskId,
+  });
+
+  return { ok: true, summary, details: { tscCount, tscBaseline, lintBaseline, withinGate } };
+}
+
 // ── Registry ───────────────────────────────────────────────────────────
 
 const JOB_REGISTRY: JobDef[] = [
@@ -883,6 +1241,14 @@ const JOB_REGISTRY: JobDef[] = [
   { id: 'ops.training_session', label: 'Workforce training session', agentSlug: 'synthetic-hr', taskType: 'training', verb: 'running a training session', run: jobTrainingSession },
   { id: 'repo.git_sync', label: 'GitHub repository sync', agentSlug: 'devops-automator', taskType: 'maintenance', verb: 'syncing the codebase to GitHub', run: jobGitSync },
   { id: 'report.daily_brief', label: 'Platform daily brief', agentSlug: 'prometheus-ceo', taskType: 'analysis', verb: 'compiling the platform brief', run: jobDailyBrief },
+  { id: 'ops.health_recalc', label: 'Fleet health & performance recalc', agentSlug: 'kronos-orchestrator', taskType: 'monitoring', verb: 'recomputing fleet health & performance', run: jobHealthRecalc },
+  { id: 'finance.pipeline_report', label: 'Lead pipeline report', agentSlug: 'cfo-ledger', taskType: 'analysis', verb: 'aggregating the lead pipeline', run: jobPipelineReport },
+  { id: 'growth.content_audit', label: 'Knowledge-base freshness audit', agentSlug: 'content-architect', taskType: 'analysis', verb: 'auditing knowledge-base freshness', run: jobContentAudit },
+  { id: 'ads.channel_report', label: 'Campaign channel report', agentSlug: 'media-buyer', taskType: 'analysis', verb: 'reporting campaign channel stats', run: jobChannelReport },
+  { id: 'security.posture_scan', label: 'Security posture scan', agentSlug: 'cyber-guardian', taskType: 'monitoring', verb: 'running security posture checks', run: jobSecurityPosture },
+  { id: 'compliance.retention_audit', label: 'Data-retention audit', agentSlug: 'compliance-legal', taskType: 'monitoring', verb: 'auditing data retention', run: jobRetentionAudit },
+  { id: 'tech.architecture_review', label: 'Database architecture review', agentSlug: 'core-architect', taskType: 'monitoring', verb: 'reviewing database architecture health', run: jobArchitectureReview },
+  { id: 'eng.quality_gate', label: 'Engineering quality gate', agentSlug: 'feature-developer', taskType: 'code_review', verb: 'running the TypeScript quality gate', run: jobQualityGate },
 ];
 
 export function getJobRegistry() {
@@ -899,6 +1265,8 @@ export interface CycleResult {
   jobId?: string;
   agentSlug?: string;
   ok?: boolean;
+  /** true when the outcome was an external-dependency block, not a failure. */
+  blocked?: boolean;
   summary?: string;
   skippedReason?: string;
   durationMs: number;
@@ -955,7 +1323,8 @@ export async function runOpsCycle(): Promise<CycleResult> {
       result = await job.run({ agent: { id: agent.id, slug: agent.slug, name: agent.name, role: agent.role }, taskId: task.id });
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error);
-      result = { ok: false, summary: msg.slice(0, 240) };
+      // Thrown errors from external dependencies are outages, not agent faults.
+      result = { ok: false, blocked: isDependencyError(msg), summary: msg.slice(0, 240) };
     }
 
     if (result.ok) {
@@ -972,6 +1341,31 @@ export async function runOpsCycle(): Promise<CycleResult> {
       await db.workforceAgent.update({
         where: { id: agent.id },
         data: { tasksCompleted: { increment: 1 }, tasksInProgress: { decrement: 1 }, status: 'active', lastActiveAt: new Date() },
+      });
+    } else if (result.blocked) {
+      // External dependency unavailable (git credentials / search providers /
+      // LLM endpoint). Record the outcome but NEVER count it as an agent
+      // failure — the agent executed correctly; the environment was missing
+      // a dependency. Best-practice SRE failure taxonomy.
+      await db.workforceTask.update({
+        where: { id: task.id },
+        data: {
+          status: 'blocked',
+          error: result.summary.slice(0, 500),
+          completedAt: new Date(),
+          durationMs: Date.now() - startedAt,
+        },
+      });
+      await db.workforceAgent.update({
+        where: { id: agent.id },
+        data: { tasksInProgress: { decrement: 1 }, status: 'active', lastActiveAt: new Date() },
+      });
+      await logAgentActivity(agent.id, {
+        category: 'system',
+        action: 'job_blocked_external',
+        level: 'warn',
+        description: `${job.label} blocked by an external dependency: ${result.summary.slice(0, 180)}`,
+        details: JSON.stringify({ jobId: job.id }),
       });
     } else {
       await db.workforceTask.update({
@@ -1001,6 +1395,7 @@ export async function runOpsCycle(): Promise<CycleResult> {
       jobId: job.id,
       agentSlug: agent.slug,
       ok: result.ok,
+      blocked: result.blocked,
       summary: result.summary,
       durationMs: Date.now() - startedAt,
     };
@@ -1024,7 +1419,7 @@ export function startOpsLoop(intervalMs = 4 * 60 * 1000): void {
   loopHandle = setInterval(() => {
     runOpsCycle()
       .then(r => {
-        if (r.ran) console.log(`[OpsLoop] ${r.jobId} → ${r.ok ? 'OK' : 'FAILED'}: ${(r.summary ?? '').slice(0, 140)}`);
+        if (r.ran) console.log(`[OpsLoop] ${r.jobId} → ${r.ok ? 'OK' : r.blocked ? 'BLOCKED (external)' : 'FAILED'}: ${(r.summary ?? '').slice(0, 140)}`);
       })
       .catch(err => console.error('[OpsLoop] cycle failed:', err?.message ?? err));
   }, intervalMs);

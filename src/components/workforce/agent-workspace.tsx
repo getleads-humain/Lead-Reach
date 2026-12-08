@@ -113,7 +113,20 @@ interface WorkforceAgentData {
   totalTokensUsed: number;
   successRate: number;
   lastActiveAt: string | null;
+  /** Live performance metrics (24h rolling window) from /api/workforce/health. */
+  performance?: AgentPerformanceData;
   _count?: { tasks: number; sessions: number; documents: number };
+}
+
+interface AgentPerformanceData {
+  score: number;
+  successRate24h: number;
+  p50DurationMs: number | null;
+  p95DurationMs: number | null;
+  throughput24h: number;
+  utilization: number;
+  freshnessMin: number | null;
+  tokensUsed24h: number;
 }
 
 interface TaskData {
@@ -210,6 +223,13 @@ function healthColor(score: number): string {
   if (score > 80) return '#10B981';
   if (score > 60) return '#F59E0B';
   if (score > 40) return '#F97316';
+  return '#EF4444';
+}
+
+function perfColor(score: number): string {
+  if (score > 80) return '#06B6D4';
+  if (score > 60) return '#3B82F6';
+  if (score > 40) return '#F59E0B';
   return '#EF4444';
 }
 
@@ -698,7 +718,7 @@ export function AgentWorkspace({ agent, onBack }: AgentWorkspaceProps) {
             </div>
             <div className="flex items-center gap-1.5">
               <TrendingUp className="size-3.5 text-sky-400" />
-              <span className="text-foreground/70 font-medium">{agent.successRate}%</span>
+              <span className="text-foreground/70 font-medium">{Math.round(agent.successRate * 100)}%</span>
               <span>Success</span>
             </div>
             <div className="flex items-center gap-1.5">
@@ -711,6 +731,68 @@ export function AgentWorkspace({ agent, onBack }: AgentWorkspaceProps) {
               <span className="font-mono text-foreground/70">{formatUptime(uptime)}</span>
             </div>
           </div>
+
+          {/* Real-time performance strip (24h rolling window) */}
+          {agent.performance && (
+            <div className="mt-3 rounded-xl border border-border/60 bg-card/60 px-4 py-3">
+              <div className="flex flex-wrap items-center gap-x-6 gap-y-2">
+                <div className="flex items-center gap-2">
+                  <Gauge className="size-4 text-cyan-400" />
+                  <span className="text-xs text-foreground/50">Performance</span>
+                  <div className="w-28">
+                    <div className="h-2 rounded-full bg-secondary overflow-hidden">
+                      <div
+                        className="h-full rounded-full transition-all duration-500"
+                        style={{
+                          width: `${agent.performance.score}%`,
+                          backgroundColor: perfColor(agent.performance.score),
+                        }}
+                      />
+                    </div>
+                  </div>
+                  <span
+                    className="text-xs font-mono font-medium"
+                    style={{ color: perfColor(agent.performance.score) }}
+                  >
+                    {agent.performance.score}/100
+                  </span>
+                </div>
+                <div className="flex items-center gap-1.5 text-xs">
+                  <Activity className="size-3.5 text-emerald-400" />
+                  <span className="text-foreground/70 font-medium">{agent.performance.throughput24h}</span>
+                  <span className="text-foreground/50">tasks / 24h</span>
+                </div>
+                <div className="flex items-center gap-1.5 text-xs">
+                  <Timer className="size-3.5 text-blue-400" />
+                  <span className="text-foreground/70 font-mono font-medium">
+                    {agent.performance.p95DurationMs !== null
+                      ? `${(agent.performance.p95DurationMs / 1000).toFixed(1)}s`
+                      : '--'}
+                  </span>
+                  <span className="text-foreground/50">p95</span>
+                </div>
+                <div className="flex items-center gap-1.5 text-xs">
+                  <Gauge className="size-3.5 text-purple-400" />
+                  <span className="text-foreground/70 font-medium">{agent.performance.utilization}%</span>
+                  <span className="text-foreground/50">capacity used</span>
+                </div>
+                <div className="flex items-center gap-1.5 text-xs">
+                  <Heart className="size-3.5 text-rose-400" />
+                  <span className="text-foreground/70 font-mono font-medium">
+                    {agent.performance.freshnessMin !== null
+                      ? `${agent.performance.freshnessMin}m`
+                      : '--'}
+                  </span>
+                  <span className="text-foreground/50">since heartbeat</span>
+                </div>
+                <div className="flex items-center gap-1.5 text-xs">
+                  <CheckCircle2 className="size-3.5 text-emerald-400" />
+                  <span className="text-foreground/70 font-medium">{agent.performance.successRate24h}%</span>
+                  <span className="text-foreground/50">success / 24h</span>
+                </div>
+              </div>
+            </div>
+          )}
 
           {/* Tab navigation */}
           <div className="mt-3 -mx-4 px-4 overflow-x-auto">

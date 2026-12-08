@@ -8,6 +8,11 @@
 
 import { db } from '@/lib/db';
 import { type WorkforceAgentDefinition } from './definitions';
+import {
+  assessAgentById,
+  getWorkforceLiveOverview,
+  type AgentPerformance,
+} from './health';
 
 // ── Types ──────────────────────────────────────────────────────────────
 
@@ -27,6 +32,13 @@ export interface WorkforceHealthOverview {
   totalTasksInProgress: number;
   totalTasksFailed: number;
   avgHealthScore: number;
+  /** v2 real-time fields (windowed, computed fresh on every read). */
+  avgPerformance: number;
+  fleetSuccessRate24h: number;
+  throughput24h: number;
+  p95DurationMs: number | null;
+  window: '24h';
+  computedAt: string;
   agents: Array<{
     slug: string;
     name: string;
@@ -35,6 +47,7 @@ export interface WorkforceHealthOverview {
     healthScore: number;
     tasksCompleted: number;
     tasksInProgress: number;
+    performance: AgentPerformance;
   }>;
 }
 
@@ -235,58 +248,23 @@ export async function addMessageToSession(sessionId: string, role: 'user' | 'ass
 
 // ── Health & Metrics ───────────────────────────────────────────────────
 
+/**
+ * Live health + real-time performance overview (v2).
+ * Computed fresh from real WorkforceTask rows on every call — never stale —
+ * and write-behind persisted so stored agent fields converge to reality.
+ */
 export async function getWorkforceHealthOverview(): Promise<WorkforceHealthOverview> {
-  const agents = await db.workforceAgent.findMany({
-    orderBy: [{ priority: 'desc' }, { name: 'asc' }],
-  });
-
-  const totalTasksCompleted = agents.reduce((sum, a) => sum + a.tasksCompleted, 0);
-  const totalTasksInProgress = agents.reduce((sum, a) => sum + a.tasksInProgress, 0);
-  const totalTasksFailed = agents.reduce((sum, a) => sum + a.tasksFailed, 0);
-  const avgHealthScore = agents.length > 0 ? Math.round(agents.reduce((sum, a) => sum + a.healthScore, 0) / agents.length) : 0;
-
-  return {
-    totalAgents: agents.length,
-    activeAgents: agents.filter(a => a.status === 'active' || a.status === 'busy').length,
-    busyAgents: agents.filter(a => a.status === 'busy').length,
-    totalTasksCompleted,
-    totalTasksInProgress,
-    totalTasksFailed,
-    avgHealthScore,
-    agents: agents.map(a => ({
-      slug: a.slug,
-      name: a.name,
-      status: a.status,
-      health: a.health,
-      healthScore: a.healthScore,
-      tasksCompleted: a.tasksCompleted,
-      tasksInProgress: a.tasksInProgress,
-    })),
-  };
+  return getWorkforceLiveOverview();
 }
 
+/**
+ * Recompute an agent's health from the rolling 24h window of real task
+ * outcomes (v2 — see lib/workforce/health.ts for the scoring model).
+ */
 export async function recalculateAgentHealth(agentId: string) {
-  const agent = await db.workforceAgent.findUnique({ where: { id: agentId } });
-  if (!agent) return;
-
-  // Health score based on success rate and recent activity
-  const totalTasks = agent.tasksCompleted + agent.tasksFailed;
-  const successRate = totalTasks > 0 ? agent.tasksCompleted / totalTasks : 1.0;
-
-  let healthScore = 100;
-  healthScore -= (1 - successRate) * 50; // Up to -50 for failures
-  if (agent.status === 'error') healthScore -= 20;
-  if (!agent.lastActiveAt || Date.now() - agent.lastActiveAt.getTime() > 3600000) healthScore -= 10; // -10 for idle > 1hr
-  healthScore = Math.max(0, Math.min(100, Math.round(healthScore)));
-
-  const health = healthScore >= 80 ? 'healthy' : healthScore >= 60 ? 'degraded' : healthScore >= 40 ? 'unhealthy' : 'critical';
-
-  await db.workforceAgent.update({
-    where: { id: agentId },
-    data: { healthScore, health, successRate },
-  });
-
-  return { healthScore, health };
+  const assessment = await assessAgentById(agentId);
+  if (!assessment) return;
+  return { healthScore: assessment.healthScore, health: assessment.health };
 }
 
 // ── Document / Knowledge Management ────────────────────────────────────
@@ -490,5 +468,14 @@ export async function ensureWorkforceBootstrapped(): Promise<{
   }
 
   const total = await db.workforceAgent.count();
+
+  // Recompute health/performance for the restored fleet so stored scores
+  // reflect the rolling-window reality instead of stale snapshot values
+  // (v2 engine — see lib/workforce/health.ts). Best-effort: never block boot.
+  try {
+    const { refreshAllAgentHealth } = await import('./health');
+    await refreshAllAgentHealth();
+  } catch { /* health refresh is best-effort */ }
+
   return { seeded: true, agents: total, restoredDocs, restoredLogs };
 }
