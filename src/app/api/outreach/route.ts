@@ -65,7 +65,7 @@ export async function POST(request: NextRequest) {
  */
 export async function PATCH(request: NextRequest) {
   try {
-    const body = (await request.json()) as { id?: string; status?: string; requiresOptIn?: boolean };
+    const body = (await request.json()) as { id?: string; status?: string; requiresOptIn?: boolean; replyText?: string };
     const { id, status } = body;
     if (!id || !status) {
       return NextResponse.json({ error: 'id and status are required' }, { status: 400 });
@@ -78,6 +78,16 @@ export async function PATCH(request: NextRequest) {
     if (status === 'delivered') data.sentAt = existing.sentAt ?? new Date();
     if (status === 'opened') data.openedAt = new Date();
     if (status === 'replied') data.repliedAt = new Date();
+
+    // ── Reply intelligence (Liaison, doc Gap 9): classify the reply text ──
+    let classification: { sentiment: string; score: number; matched: string[] } | null = null;
+    if (status === 'replied' && body.replyText?.trim()) {
+      const { classifySentiment } = await import('@/lib/lifecycle/sentiment');
+      const result = classifySentiment(body.replyText);
+      classification = { sentiment: result.sentiment, score: result.score, matched: result.matched };
+      data.replySummary = body.replyText.slice(0, 500);
+      data.replySentiment = result.sentiment;
+    }
 
     // ── Gatekeeper hard gate on SEND ──
     let gate: Awaited<ReturnType<typeof assertOutreachAllowed>> | null = null;
@@ -119,6 +129,23 @@ export async function PATCH(request: NextRequest) {
           summary: `${existing.channel} ${existing.type} → ${status} (lead: ${existing.lead.companyName})`,
           payload: { outreachId: id, from: existing.status, to: status },
         });
+      }
+      // Classified replies get their own audit event + health recompute.
+      if (classification) {
+        await recordEvent({
+          eventType: 'reply_classified',
+          accountId: leadAccount,
+          entityType: 'lead',
+          entityId: existing.leadId,
+          actorType: 'user',
+          actorId: null,
+          summary: `Reply from ${existing.lead.companyName} classified ${classification.sentiment} (${classification.score > 0 ? '+' : ''}${classification.score})`,
+          payload: { outreachId: id, sentiment: classification.sentiment, score: classification.score, matched: classification.matched },
+        });
+        if (leadAccount) {
+          const { computeHealthSnapshot } = await import('@/lib/lifecycle/health');
+          await computeHealthSnapshot(leadAccount, { actorType: 'user', actorId: null });
+        }
       }
     } catch (eventError) {
       console.error('[outreach PATCH] lifecycle event failed:', eventError);

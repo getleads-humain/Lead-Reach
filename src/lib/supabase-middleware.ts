@@ -121,6 +121,10 @@ export async function updateSession(request: NextRequest) {
     '/api/knowledge/',                  // Knowledge base API (stats, list, search, doc, gap-report — preview-accessible)
     '/api/workforce',                   // Workforce agents API (list, health, agent detail, chat, tasks, sessions, documents)
     '/api/tokens',                      // Platform token registry (list, create, scan, update)
+    // Machine-to-machine lifecycle endpoints — they enforce their own Bearer
+    // key (LIFECYCLE_INGEST_KEY / CRON_SECRET) inside the route handler.
+    '/api/lifecycle/product-events',    // Product usage ingestion (Activate) — Bearer key required cross-origin
+    '/api/lifecycle/cron',              // Lifecycle scheduled jobs — Bearer key / ?secret= required cross-origin
   ];
 
   // Static assets and Next.js internals

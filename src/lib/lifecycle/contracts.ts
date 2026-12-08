@@ -39,10 +39,11 @@ export interface ContractMutationResult {
   accountMrrSynced?: number;
 }
 
-/** Allowed status transitions — forward commercial lifecycle; history via events. */
+/** Allowed status transitions — forward commercial lifecycle; history via events.
+ *  A contract may renew directly from active (customer signs early / auto-renew). */
 const FORWARD: Record<string, string[]> = {
   draft: ['active', 'cancelled'],
-  active: ['renewing', 'expired', 'cancelled'],
+  active: ['renewing', 'renewed', 'expired', 'cancelled'],
   renewing: ['renewed', 'expired', 'cancelled', 'active'],
   renewed: ['active', 'cancelled'],
   expired: ['renewed', 'cancelled'],

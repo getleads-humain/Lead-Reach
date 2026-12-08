@@ -44,13 +44,33 @@ function toCount(value: string | null | undefined): number | null {
   return Number.isFinite(n) && n > 0 ? n : null;
 }
 
-/** Estimate a starting MRR from lead signals (transparent heuristic, no invention). */
+/** Estimate a starting MRR from lead signals.
+ *
+ *  Transparent heuristic — every account carries its basis in `notes` and
+ *  the signed contract replaces it the moment Relay/DealDesk records the
+ *  real value (contract engine syncs account.mrr from the signed value).
+ *  Company revenue (revenueEstimate) refines the band; lead score modulates
+ *  within it (a 80+ scored lead suggests the stronger package). */
 function estimateMrr(lead: { revenueEstimate: string | null; employeeCount: string | null; leadScore: number }): { mrr: number; basis: string } {
   const employees = toCount(lead.employeeCount);
-  if (employees != null && employees >= 5000) return { mrr: 2500, basis: 'enterprise band (5000+ employees)' };
-  if (employees != null && employees >= 500) return { mrr: 1000, basis: 'mid-market band (500-4999 employees)' };
-  if (employees != null && employees >= 50) return { mrr: 500, basis: 'growth band (50-499 employees)' };
-  return { mrr: 250, basis: 'default band (<50 employees or unknown)' };
+  const revenue = toCount(lead.revenueEstimate);
+  // Band: employees first, then annual revenue (in USD) as a cross-check.
+  let band: 'enterprise' | 'mid-market' | 'growth' | 'default';
+  if ((employees != null && employees >= 5000) || (revenue != null && revenue >= 500_000_000)) band = 'enterprise';
+  else if ((employees != null && employees >= 500) || (revenue != null && revenue >= 10_000_000)) band = 'mid-market';
+  else if ((employees != null && employees >= 50) || (revenue != null && revenue >= 1_000_000)) band = 'growth';
+  else band = 'default';
+  const base = band === 'enterprise' ? 2500 : band === 'mid-market' ? 1000 : band === 'growth' ? 500 : 250;
+  const bandLabel =
+    band === 'enterprise' ? 'enterprise band (5000+ employees or $500M+ revenue)' :
+    band === 'mid-market' ? 'mid-market band (500-4999 employees or $10M+ revenue)' :
+    band === 'growth' ? 'growth band (50-499 employees or $1M+ revenue)' :
+    'default band (<50 employees, unknown revenue)';
+  // Lead-score modulation: ±20% within the band (documented, reversible).
+  const modulation = lead.leadScore >= 80 ? 1.2 : lead.leadScore >= 60 ? 1.0 : 0.85;
+  const mrr = Math.round(base * modulation);
+  const modNote = modulation !== 1 ? ` lead-score ${lead.leadScore} modulation ×${modulation}` : '';
+  return { mrr, basis: `${bandLabel}.${modNote} Replace with the signed value via Relay → update contract.` };
 }
 
 /**
@@ -223,13 +243,13 @@ export async function convertWonLead(leadId: string, actor: { actorType: 'user' 
         name: `${lead.companyName} — annual subscription`,
         status: 'active',
         renewalDate: renewal,
-        value: mrr * 12,
-        billingCycle: 'monthly',
+        value: mrr * 12, // annual contract value (billingCycle: annual — consistent)
+        billingCycle: 'annual',
         autoRenew: true,
         terms: JSON.stringify({
           source: 'Relay handoff (default terms)',
           mrr,
-          note: 'Terms snapshot created at handoff — edit to reflect the signed agreement.',
+          note: 'Terms snapshot created at handoff — edit to reflect the signed agreement (Relay → update contract).',
         }),
       },
     });

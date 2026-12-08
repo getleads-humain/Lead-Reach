@@ -180,6 +180,93 @@ export function Account360({ accountId, open, onClose }: Account360Props) {
     }
   };
 
+  // ── Inline commercial editors (DealDesk opportunities / Relay contracts) ──
+  const updateOppStage = async (
+    opp: Account360Data['opportunities'][number],
+    stage: string,
+  ) => {
+    setBusy(`opp.${opp.id}`);
+    setActionResult(null);
+    try {
+      const result = await safeFetchJSON<{ reason?: string }>('/api/lifecycle/opportunities', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ opportunityId: opp.id, stage }),
+      });
+      setActionResult(`Stage: ${result.reason ?? 'updated'}`);
+      await load();
+    } catch (e) {
+      setActionResult(`Stage change failed: ${e instanceof Error ? e.message : 'error'}`);
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const updateOppAmount = async (
+    opp: Account360Data['opportunities'][number],
+    amount: number,
+  ) => {
+    setBusy(`opp.${opp.id}`);
+    try {
+      await safeFetchJSON('/api/lifecycle/opportunities', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ opportunityId: opp.id, amount }),
+      });
+      setActionResult('Opportunity amount updated.');
+      await load();
+    } catch (e) {
+      setActionResult(`Amount update failed: ${e instanceof Error ? e.message : 'error'}`);
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const updateContractStatus = async (
+    contract: Account360Data['contracts'][number],
+    status: string,
+  ) => {
+    setBusy(`contract.${contract.id}`);
+    setActionResult(null);
+    try {
+      const result = await safeFetchJSON<{ reason?: string; accountMrrSynced?: number | null }>('/api/lifecycle/contracts', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ contractId: contract.id, status }),
+      });
+      setActionResult(
+        `Contract: ${result.reason ?? 'updated'}${result.accountMrrSynced != null ? ` — account MRR synced to $${result.accountMrrSynced.toLocaleString()}/mo` : ''}`,
+      );
+      await load();
+    } catch (e) {
+      setActionResult(`Contract update failed: ${e instanceof Error ? e.message : 'error'}`);
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const updateContractValue = async (
+    contract: Account360Data['contracts'][number],
+    value: number,
+  ) => {
+    setBusy(`contract.${contract.id}`);
+    try {
+      const result = await safeFetchJSON<{ accountMrrSynced?: number | null }>('/api/lifecycle/contracts', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ contractId: contract.id, value }),
+      });
+      setActionResult(
+        `Contract value updated${result.accountMrrSynced != null ? ` — account MRR synced to $${result.accountMrrSynced.toLocaleString()}/mo` : ''}`,
+      );
+      await load();
+    } catch (e) {
+      setActionResult(`Value update failed: ${e instanceof Error ? e.message : 'error'}`);
+    } finally {
+      setBusy(null);
+    }
+  };
+
   return (
     <Dialog open={open} onOpenChange={(v) => { if (!v) onClose(); }}>
       <DialogContent className="max-w-6xl max-h-[92vh] flex flex-col">
@@ -393,22 +480,70 @@ export function Account360({ accountId, open, onClose }: Account360Props) {
 
                 {/* Opportunities + contracts */}
                 <Card>
-                  <CardHeader className="pb-2"><CardTitle className="text-base flex items-center gap-2"><FileText className="h-4 w-4 text-indigo-500" /> Opportunities & Contracts</CardTitle></CardHeader>
+                  <CardHeader className="pb-2"><CardTitle className="text-base flex items-center gap-2"><FileText className="h-4 w-4 text-indigo-500" /> Opportunities &amp; Contracts</CardTitle></CardHeader>
                   <CardContent className="space-y-3">
+                    {data.opportunities.length === 0 && data.contracts.length === 0 && (
+                      <p className="text-sm text-muted-foreground">No opportunities or contracts yet — DealDesk can create one mid-funnel.</p>
+                    )}
                     {data.opportunities.map((o) => (
                       <div key={o.id} className="text-sm">
-                        <div className="flex justify-between"><span className="font-medium">{o.name}</span><Badge variant="outline">{o.stage}</Badge></div>
-                        <div className="text-xs text-muted-foreground">
-                          ${o.amount.toLocaleString()} · probability {o.probability}%{o.nextStep ? ` · next: ${o.nextStep}` : ''}
+                        <div className="flex justify-between items-center gap-2"><span className="font-medium">{o.name}</span>
+                          <Select
+                            value={o.stage}
+                            onValueChange={(v) => void updateOppStage(o, v)}
+                            disabled={busy !== null || o.stage === 'lost'}
+                          >
+                            <SelectTrigger className="w-36 h-8"><SelectValue /></SelectTrigger>
+                            <SelectContent>
+                              {['discovery', 'qualification', 'proposal', 'negotiation', 'won', 'lost'].map((s) => <SelectItem key={s} value={s}>{s}</SelectItem>)}
+                            </SelectContent>
+                          </Select>
+                        </div>
+                        <div className="text-xs text-muted-foreground flex items-center gap-2 mt-0.5">
+                          <span>$</span>
+                          <Input
+                            type="number"
+                            defaultValue={o.amount}
+                            className="w-24 h-6 text-xs"
+                            disabled={busy !== null}
+                            onBlur={(e) => {
+                              const v = Number(e.target.value);
+                              if (Number.isFinite(v) && v !== o.amount) void updateOppAmount(o, v);
+                            }}
+                          />
+                          <span>· probability {o.probability}%{o.nextStep ? ` · next: ${o.nextStep}` : ''}</span>
                         </div>
                       </div>
                     ))}
                     {data.contracts.map((c) => (
                       <div key={c.id} className="text-sm border-t pt-2">
-                        <div className="flex justify-between"><span className="font-medium">{c.name}</span><Badge variant={c.status === 'active' ? 'secondary' : 'outline'}>{c.status}</Badge></div>
-                        <div className="text-xs text-muted-foreground">
-                          ${c.value.toLocaleString()} / {c.billingCycle} · {c.autoRenew ? 'auto-renew' : 'manual renewal'}
-                          {c.renewalDate ? ` · renews ${new Date(c.renewalDate).toLocaleDateString()}` : ''}
+                        <div className="flex justify-between items-center gap-2">
+                          <span className="font-medium">{c.name}</span>
+                          <Select
+                            value={c.status}
+                            onValueChange={(v) => void updateContractStatus(c, v)}
+                            disabled={busy !== null || c.status === 'cancelled'}
+                          >
+                            <SelectTrigger className="w-32 h-8"><SelectValue /></SelectTrigger>
+                            <SelectContent>
+                              {['draft', 'active', 'renewing', 'renewed', 'expired', 'cancelled'].map((s) => <SelectItem key={s} value={s}>{s}</SelectItem>)}
+                            </SelectContent>
+                          </Select>
+                        </div>
+                        <div className="text-xs text-muted-foreground flex items-center gap-2 mt-0.5">
+                          <span>$</span>
+                          <Input
+                            type="number"
+                            defaultValue={c.value}
+                            className="w-28 h-6 text-xs"
+                            disabled={busy !== null}
+                            onBlur={(e) => {
+                              const v = Number(e.target.value);
+                              if (Number.isFinite(v) && v !== c.value) void updateContractValue(c, v);
+                            }}
+                          />
+                          <span>/ {c.billingCycle} · {c.autoRenew ? 'auto-renew' : 'manual renewal'}
+                          {c.renewalDate ? ` · renews ${new Date(c.renewalDate).toLocaleDateString()}` : ''}</span>
                         </div>
                       </div>
                     ))}

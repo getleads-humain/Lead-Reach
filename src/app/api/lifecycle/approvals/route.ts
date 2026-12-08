@@ -70,13 +70,28 @@ export async function POST(request: NextRequest) {
       payload: { actionType: approval.actionType, decision, reason: body.reason ?? null },
     });
 
-    // Execute the gated transition when it is a state change we can apply
+    // Execute the gated transition when it is a state change we can apply.
+    // viaApproval=true: the human already decided — apply without re-queueing.
+    // Covers stage_transition (churn/expansion) and data_deletion (opt-out).
     let executed: string | null = null;
-    if (decision === 'approve' && approval.actionType === 'stage_transition' && approval.entityType === 'account' && approval.entityId) {
+    const isTransitionApproval =
+      approval.entityType === 'account' &&
+      approval.entityId &&
+      ['stage_transition', 'data_deletion', 'expansion_offer'].includes(approval.actionType) &&
+      typeof safeParse(approval.payload) === 'object' &&
+      safeParse(approval.payload) !== null &&
+      'transition' in (safeParse(approval.payload) as Record<string, unknown>);
+    if (decision === 'approve' && isTransitionApproval) {
       const payload = safeParse(approval.payload) as { transition?: string } | null;
       const to = payload?.transition?.split('->')[1];
       if (to) {
-        const result = await applyAccountTransition(approval.entityId, to, { actorType: 'user', actorId: body.decidedBy ?? 'user' }, 'Approved via approval inbox');
+        const result = await applyAccountTransition(
+          approval.entityId!,
+          to,
+          { actorType: 'user', actorId: body.decidedBy ?? 'user' },
+          'Approved via approval inbox',
+          { viaApproval: true },
+        );
         executed = result.ok ? `Transition applied: ${result.state}` : result.reason;
       }
     }

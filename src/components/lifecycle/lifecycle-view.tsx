@@ -25,8 +25,8 @@ import { safeFetchJSON } from '@/lib/utils';
 import { Account360 } from './account-360';
 import { AgentsPanel } from './agents-panel';
 import {
-  Activity, ArrowLeftRight, BarChart3, Building2, CalendarClock, CheckCircle2, HeartPulse,
-  Loader2, Mail, Plus, RefreshCw, ShieldCheck, Target, TrendingUp, Users, XCircle,
+  Activity, ArrowLeftRight, BarChart3, Building2, CalendarClock, CheckCircle2, FileText,
+  HeartPulse, Loader2, Mail, Plus, RefreshCw, Scale, ShieldCheck, Target, TrendingUp, Users, XCircle,
 } from 'lucide-react';
 
 // ── Shared shapes ────────────────────────────────────────────────────────
@@ -70,6 +70,43 @@ interface MetricsData {
   computedAt: string;
 }
 
+interface PipelineData {
+  opportunities: Array<{
+    id: string; accountId: string; accountName: string; accountState: string;
+    name: string; stage: string; amount: number; probability: number;
+    competitor: string | null; lossReason: string | null;
+    nextStep: string | null; nextStepDueAt: string | null;
+    closedAt: string | null; updatedAt: string;
+  }>;
+  forecast: {
+    openCount: number; openValue: number; weightedValue: number;
+    byStage: Array<{ stage: string; count: number; value: number; weighted: number }>;
+    wonCount: number; wonValue: number; lostCount: number; winRate: number | null;
+    overdueNextSteps: Array<{ id: string; name: string; account: string; nextStep: string | null; dueAt: string }>;
+    lossReasons: Array<{ reason: string; count: number }>;
+  };
+}
+
+interface DecisionsData {
+  entries: Array<{
+    id: string; metric: string; threshold: string | null; observedValue: string | null;
+    decision: string; owner: string | null; agentAction: string | null;
+    expectedOutcome: string | null; postResult: string | null; status: string;
+    account: { id: string; name: string } | null; createdAt: string; updatedAt: string;
+  }>;
+  counts: Record<string, number>;
+}
+
+const OPP_STAGES = ['discovery', 'qualification', 'proposal', 'negotiation', 'won', 'lost'];
+const STAGE_COLORS: Record<string, string> = {
+  discovery: 'bg-zinc-500/15 text-zinc-600',
+  qualification: 'bg-sky-500/15 text-sky-600',
+  proposal: 'bg-indigo-500/15 text-indigo-600',
+  negotiation: 'bg-amber-500/15 text-amber-600',
+  won: 'bg-emerald-500/15 text-emerald-600',
+  lost: 'bg-red-500/15 text-red-600',
+};
+
 const STATE_FILTERS = ['all', 'prospect', 'onboarding', 'activating', 'adopting', 'value_delivered', 'renewing', 'expanded', 'churned', 'opted_out', 'won_back'];
 
 function healthBadge(state: string | undefined | null): { label: string; className: string } {
@@ -100,18 +137,22 @@ export function LifecycleView() {
         <TabsList className="flex-wrap h-auto">
           <TabsTrigger value="portfolio">Portfolio</TabsTrigger>
           <TabsTrigger value="accounts">Accounts</TabsTrigger>
+          <TabsTrigger value="pipeline">Pipeline</TabsTrigger>
           <TabsTrigger value="health">Health</TabsTrigger>
           <TabsTrigger value="approvals">Approvals</TabsTrigger>
           <TabsTrigger value="consent">Consent</TabsTrigger>
           <TabsTrigger value="agents">Agents</TabsTrigger>
+          <TabsTrigger value="decisions">Decisions</TabsTrigger>
           <TabsTrigger value="metrics">Metrics</TabsTrigger>
         </TabsList>
         <TabsContent value="portfolio" className="mt-4"><PortfolioTab /></TabsContent>
         <TabsContent value="accounts" className="mt-4"><AccountsTab /></TabsContent>
+        <TabsContent value="pipeline" className="mt-4"><PipelineTab /></TabsContent>
         <TabsContent value="health" className="mt-4"><HealthTab /></TabsContent>
         <TabsContent value="approvals" className="mt-4"><ApprovalsTab /></TabsContent>
         <TabsContent value="consent" className="mt-4"><ConsentTab /></TabsContent>
         <TabsContent value="agents" className="mt-4"><AgentsPanel /></TabsContent>
+        <TabsContent value="decisions" className="mt-4"><DecisionsTab /></TabsContent>
         <TabsContent value="metrics" className="mt-4"><MetricsTab /></TabsContent>
       </Tabs>
     </div>
@@ -742,6 +783,423 @@ function ConsentTab() {
           ))}
         </CardContent>
       </Card>
+    </div>
+  );
+}
+
+// ── Pipeline (opportunities + forecast, DealDesk) ────────────────────────
+
+function PipelineTab() {
+  const [data, setData] = useState<PipelineData | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [busyId, setBusyId] = useState<string | null>(null);
+  const [message, setMessage] = useState<string | null>(null);
+  const [stageFilter, setStageFilter] = useState('all');
+  const [createOpen, setCreateOpen] = useState(false);
+  const [createError, setCreateError] = useState<string | null>(null);
+  const [accounts, setAccounts] = useState<Array<{ id: string; name: string }>>([]);
+  const [newOpp, setNewOpp] = useState({ accountId: '', name: '', stage: 'discovery', amount: '', probability: '', nextStep: '' });
+  const [lossPrompt, setLossPrompt] = useState<{ id: string; name: string } | null>(null);
+  const [lossReason, setLossReason] = useState('');
+
+  const load = useCallback(async () => {
+    try {
+      const result = await safeFetchJSON<PipelineData>('/api/lifecycle/opportunities');
+      setData(result);
+    } catch {
+      setData(null);
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    const t = setTimeout(() => { void load(); }, 0);
+    return () => clearTimeout(t);
+  }, [load]);
+
+  useEffect(() => {
+    if (!createOpen) return;
+    let cancelled = false;
+    (async () => {
+      try {
+        const rows = await safeFetchJSON<Array<{ id: string; name: string }>>('/api/lifecycle/accounts');
+        if (!cancelled) setAccounts(rows);
+      } catch { /* keep empty */ }
+    })();
+    return () => { cancelled = true; };
+  }, [createOpen]);
+
+  const patchOpp = async (opportunityId: string, payload: Record<string, unknown>, label: string) => {
+    setBusyId(opportunityId);
+    setMessage(null);
+    try {
+      const result = await safeFetchJSON<{ reason?: string }>('/api/lifecycle/opportunities', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ opportunityId, ...payload }),
+      });
+      setMessage(`${label}${result.reason ? ` — ${result.reason}` : ''}`);
+      await load();
+    } catch (e) {
+      setMessage(`${label} failed: ${e instanceof Error ? e.message : 'error'}`);
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const changeStage = async (opp: PipelineData['opportunities'][number], stage: string) => {
+    if (stage === 'lost' && !opp.lossReason) {
+      setLossPrompt({ id: opp.id, name: opp.name });
+      return;
+    }
+    await patchOpp(opp.id, { stage }, `Stage → ${stage}`);
+  };
+
+  const submitLoss = async () => {
+    if (!lossPrompt) return;
+    const reason = lossReason.trim();
+    if (!reason) return;
+    await patchOpp(lossPrompt.id, { stage: 'lost', lossReason: reason }, 'Loss recorded');
+    setLossPrompt(null);
+    setLossReason('');
+  };
+
+  const createOpportunity = async () => {
+    setCreateError(null);
+    try {
+      await safeFetchJSON('/api/lifecycle/opportunities', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          accountId: newOpp.accountId,
+          name: newOpp.name,
+          stage: newOpp.stage,
+          amount: newOpp.amount || undefined,
+          probability: newOpp.probability || undefined,
+          nextStep: newOpp.nextStep || undefined,
+        }),
+      });
+      setCreateOpen(false);
+      setNewOpp({ accountId: '', name: '', stage: 'discovery', amount: '', probability: '', nextStep: '' });
+      await load();
+    } catch (e) {
+      setCreateError(e instanceof Error ? e.message : 'Failed to create');
+    }
+  };
+
+  if (loading) return <LoadingSpinner />;
+  if (!data) return <ErrorText />;
+
+  const filtered = stageFilter === 'all' ? data.opportunities : data.opportunities.filter((o) => o.stage === stageFilter);
+  const f = data.forecast;
+
+  return (
+    <div className="space-y-4">
+      <div className="grid grid-cols-2 md:grid-cols-5 gap-3">
+        <KpiCard label="Open opportunities" value={f.openCount} icon={<Target className="h-4 w-4" />} />
+        <KpiCard label="Open pipeline" value={`$${f.openValue.toLocaleString()}`} icon={<TrendingUp className="h-4 w-4" />} />
+        <KpiCard label="Weighted forecast" value={`$${f.weightedValue.toLocaleString()}`} icon={<BarChart3 className="h-4 w-4" />} />
+        <KpiCard label="Win rate" value={f.winRate != null ? `${f.winRate}%` : '—'} icon={<CheckCircle2 className="h-4 w-4" />} />
+        <KpiCard label="Overdue next steps" value={f.overdueNextSteps.length} icon={<CalendarClock className="h-4 w-4" />} warn={f.overdueNextSteps.length > 0} />
+      </div>
+
+      <div className="flex flex-wrap items-center gap-2">
+        <Select value={stageFilter} onValueChange={setStageFilter}>
+          <SelectTrigger className="w-44"><SelectValue /></SelectTrigger>
+          <SelectContent>
+            <SelectItem value="all">All stages ({data.opportunities.length})</SelectItem>
+            {OPP_STAGES.map((s) => <SelectItem key={s} value={s}>{s}</SelectItem>)}
+          </SelectContent>
+        </Select>
+        <Button variant="outline" onClick={() => setCreateOpen(true)}><Plus className="h-4 w-4 mr-1" /> New opportunity</Button>
+        <Button variant="ghost" size="icon" onClick={() => void load()}><RefreshCw className="h-4 w-4" /></Button>
+        {message && <span className="text-sm text-muted-foreground">{message}</span>}
+      </div>
+
+      {f.byStage.length > 0 && (
+        <Card>
+          <CardHeader className="pb-2"><CardTitle className="text-base">Pipeline by stage</CardTitle></CardHeader>
+          <CardContent className="flex flex-wrap gap-2">
+            {f.byStage.map((s) => (
+              <span key={s.stage} className={`rounded px-3 py-1.5 text-sm ${STAGE_COLORS[s.stage] ?? 'bg-muted'}`}>
+                {s.stage}: {s.count} · ${s.value.toLocaleString()} · weighted ${Math.round(s.weighted).toLocaleString()}
+              </span>
+            ))}
+          </CardContent>
+        </Card>
+      )}
+
+      {filtered.length === 0 ? (
+        <Card><CardContent className="py-10 text-center text-sm text-muted-foreground">
+          No opportunities yet. Create one mid-funnel (DealDesk), or convert a won lead via Relay — the handoff creates the won opportunity.
+        </CardContent></Card>
+      ) : (
+        <div className="rounded-md border overflow-x-auto">
+          <table className="w-full text-sm">
+            <thead className="bg-muted/50 text-left">
+              <tr>
+                <th className="px-3 py-2 font-medium">Opportunity</th>
+                <th className="px-3 py-2 font-medium">Account</th>
+                <th className="px-3 py-2 font-medium">Stage</th>
+                <th className="px-3 py-2 font-medium">Amount</th>
+                <th className="px-3 py-2 font-medium w-36">Probability</th>
+                <th className="px-3 py-2 font-medium">Next step</th>
+                <th className="px-3 py-2 font-medium">Competitor / loss</th>
+              </tr>
+            </thead>
+            <tbody>
+              {filtered.map((o) => (
+                <tr key={o.id} className="border-t">
+                  <td className="px-3 py-2">
+                    <div className="font-medium">{o.name}</div>
+                    <div className="text-xs text-muted-foreground">updated {new Date(o.updatedAt).toLocaleDateString()}</div>
+                  </td>
+                  <td className="px-3 py-2">{o.accountName}</td>
+                  <td className="px-3 py-2">
+                    <Select value={o.stage} onValueChange={(v) => void changeStage(o, v)} disabled={busyId === o.id || o.stage === 'lost' || o.stage === 'won'}>
+                      <SelectTrigger className="w-36 h-8"><SelectValue /></SelectTrigger>
+                      <SelectContent>
+                        {OPP_STAGES.map((s) => <SelectItem key={s} value={s}>{s}</SelectItem>)}
+                      </SelectContent>
+                    </Select>
+                  </td>
+                  <td className="px-3 py-2">
+                    <Input
+                      type="number"
+                      defaultValue={o.amount}
+                      className="w-28 h-8"
+                      disabled={busyId === o.id}
+                      onBlur={(e) => {
+                        const v = Number(e.target.value);
+                        if (Number.isFinite(v) && v !== o.amount) void patchOpp(o.id, { amount: v }, 'Amount updated');
+                      }}
+                    />
+                  </td>
+                  <td className="px-3 py-2">
+                    <div className="flex items-center gap-2">
+                      <Progress value={o.probability} className="h-2 flex-1" />
+                      <span className="text-xs text-muted-foreground w-8">{o.probability}%</span>
+                    </div>
+                  </td>
+                  <td className="px-3 py-2 text-xs">
+                    {o.nextStep ?? '—'}
+                    {o.nextStepDueAt && <div className="text-muted-foreground">due {new Date(o.nextStepDueAt).toLocaleDateString()}</div>}
+                  </td>
+                  <td className="px-3 py-2 text-xs">
+                    {o.competitor && <div className="text-amber-600">vs {o.competitor}</div>}
+                    {o.lossReason && <div className="text-red-600">lost: {o.lossReason}</div>}
+                    {!o.competitor && !o.lossReason && '—'}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+
+      {f.lossReasons.length > 0 && (
+        <Card>
+          <CardHeader className="pb-2"><CardTitle className="text-base">Loss reasons (honest loss capture)</CardTitle></CardHeader>
+          <CardContent className="flex flex-wrap gap-2">
+            {f.lossReasons.map((l) => (
+              <Badge key={l.reason} variant="outline" className="text-sm px-3 py-1">{l.reason}: {l.count}</Badge>
+            ))}
+          </CardContent>
+        </Card>
+      )}
+
+      <Dialog open={createOpen} onOpenChange={setCreateOpen}>
+        <DialogContent>
+          <DialogHeader><DialogTitle>New opportunity</DialogTitle></DialogHeader>
+          <div className="space-y-3">
+            <div>
+              <Label>Account</Label>
+              <Select value={newOpp.accountId} onValueChange={(v) => setNewOpp((s) => ({ ...s, accountId: v }))}>
+                <SelectTrigger><SelectValue placeholder="Select account" /></SelectTrigger>
+                <SelectContent>
+                  {accounts.map((a) => <SelectItem key={a.id} value={a.id}>{a.name}</SelectItem>)}
+                </SelectContent>
+              </Select>
+            </div>
+            <div><Label htmlFor="opp-name">Name</Label><Input id="opp-name" value={newOpp.name} onChange={(e) => setNewOpp((s) => ({ ...s, name: e.target.value }))} placeholder="Acme — Q1 platform deal" /></div>
+            <div className="grid grid-cols-3 gap-2">
+              <div>
+                <Label>Stage</Label>
+                <Select value={newOpp.stage} onValueChange={(v) => setNewOpp((s) => ({ ...s, stage: v }))}>
+                  <SelectTrigger><SelectValue /></SelectTrigger>
+                  <SelectContent>
+                    {OPP_STAGES.filter((s) => s !== 'won' && s !== 'lost').map((s) => <SelectItem key={s} value={s}>{s}</SelectItem>)}
+                  </SelectContent>
+                </Select>
+              </div>
+              <div><Label htmlFor="opp-amount">Amount ($)</Label><Input id="opp-amount" type="number" value={newOpp.amount} onChange={(e) => setNewOpp((s) => ({ ...s, amount: e.target.value }))} placeholder="24000" /></div>
+              <div><Label htmlFor="opp-prob">Probability %</Label><Input id="opp-prob" type="number" value={newOpp.probability} onChange={(e) => setNewOpp((s) => ({ ...s, probability: e.target.value }))} placeholder="40" /></div>
+            </div>
+            <div><Label htmlFor="opp-next">Next step</Label><Input id="opp-next" value={newOpp.nextStep} onChange={(e) => setNewOpp((s) => ({ ...s, nextStep: e.target.value }))} placeholder="Security review call" /></div>
+            {createError && <p className="text-sm text-destructive">{createError}</p>}
+          </div>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setCreateOpen(false)}>Cancel</Button>
+            <Button disabled={!newOpp.accountId || !newOpp.name.trim()} onClick={createOpportunity}>Create</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog open={lossPrompt != null} onOpenChange={(open) => { if (!open) { setLossPrompt(null); setLossReason(''); } }}>
+        <DialogContent>
+          <DialogHeader><DialogTitle>Record the loss reason</DialogTitle></DialogHeader>
+          <p className="text-sm text-muted-foreground">
+            Losses require a reason (honest loss capture) — it feeds win-back evaluation and the loss-reason metrics.
+          </p>
+          <Input value={lossReason} onChange={(e) => setLossReason(e.target.value)} placeholder="e.g. Chose incumbent on price" autoFocus />
+          <DialogFooter>
+            <Button variant="outline" onClick={() => { setLossPrompt(null); setLossReason(''); }}>Cancel</Button>
+            <Button disabled={!lossReason.trim()} onClick={submitLoss}>Record loss</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+    </div>
+  );
+}
+
+// ── Decisions (Steward ledger) ───────────────────────────────────────────
+
+function DecisionsTab() {
+  const [data, setData] = useState<DecisionsData | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [statusFilter, setStatusFilter] = useState('all');
+  const [closePrompt, setClosePrompt] = useState<DecisionsData['entries'][number] | null>(null);
+  const [postResult, setPostResult] = useState('');
+  const [closeStatus, setCloseStatus] = useState('succeeded');
+  const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState<string | null>(null);
+
+  const load = useCallback(async () => {
+    try {
+      const result = await safeFetchJSON<DecisionsData>(`/api/lifecycle/decisions?status=${statusFilter}`);
+      setData(result);
+    } catch {
+      setData(null);
+    } finally {
+      setLoading(false);
+    }
+  }, [statusFilter]);
+
+  useEffect(() => {
+    const t = setTimeout(() => { void load(); }, 0);
+    return () => clearTimeout(t);
+  }, [load]);
+
+  const submitClose = async () => {
+    if (!closePrompt) return;
+    setBusy(true);
+    setMessage(null);
+    try {
+      await safeFetchJSON('/api/lifecycle/decisions', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: closePrompt.id, postResult, status: closeStatus }),
+      });
+      setMessage(`Decision on "${closePrompt.metric}" closed as ${closeStatus}.`);
+      setClosePrompt(null);
+      setPostResult('');
+      await load();
+    } catch (e) {
+      setMessage(`Failed: ${e instanceof Error ? e.message : 'error'}`);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  if (loading && !data) return <LoadingSpinner />;
+  if (!data) return <ErrorText />;
+
+  return (
+    <div className="space-y-3">
+      <div className="flex flex-wrap items-center gap-2">
+        <Select value={statusFilter} onValueChange={setStatusFilter}>
+          <SelectTrigger className="w-40"><SelectValue /></SelectTrigger>
+          <SelectContent>
+            {['all', 'open', 'succeeded', 'failed', 'superseded'].map((s) => <SelectItem key={s} value={s}>{s}</SelectItem>)}
+          </SelectContent>
+        </Select>
+        <span className="text-sm text-muted-foreground">
+          {Object.entries(data.counts).map(([k, v]) => `${k}: ${v}`).join(' · ') || 'no decisions yet'}
+        </span>
+        <Button variant="ghost" size="icon" onClick={() => void load()}><RefreshCw className="h-4 w-4" /></Button>
+      </div>
+      {message && <div className="rounded-md border bg-muted/50 px-3 py-2 text-sm">{message}</div>}
+
+      <p className="text-xs text-muted-foreground">
+        Every material metric-driven decision, reviewable and accountable: metric → threshold → decision → owner → expected outcome → post-result. Compass and Steward append; humans close the loop.
+      </p>
+
+      {data.entries.length === 0 ? (
+        <Card><CardContent className="py-10 text-center text-sm text-muted-foreground">
+          No decisions recorded. Run Compass → plan a campaign or Steward → record a decision (Agents tab).
+        </CardContent></Card>
+      ) : (
+        <div className="space-y-2">
+          {data.entries.map((e) => (
+            <Card key={e.id}>
+              <CardContent className="py-3 space-y-1.5">
+                <div className="flex items-center gap-2 flex-wrap">
+                  <Badge variant={e.status === 'open' ? 'default' : e.status === 'succeeded' ? 'secondary' : e.status === 'failed' ? 'destructive' : 'outline'}>{e.status}</Badge>
+                  <span className="font-medium">{e.metric}</span>
+                  {e.threshold && <Badge variant="outline">threshold {e.threshold}</Badge>}
+                  {e.owner && <span className="text-xs text-muted-foreground">owner: {e.owner}</span>}
+                  {e.account && <span className="text-xs text-muted-foreground">· {e.account.name}</span>}
+                  <span className="text-xs text-muted-foreground ml-auto">{new Date(e.createdAt).toLocaleString()}</span>
+                </div>
+                <p className="text-sm">{e.decision}</p>
+                {e.observedValue && <p className="text-xs text-muted-foreground">observed: {e.observedValue}</p>}
+                {e.expectedOutcome && <p className="text-xs text-muted-foreground">expected: {e.expectedOutcome}</p>}
+                {e.postResult && (
+                  <p className={`text-xs ${e.status === 'failed' ? 'text-red-600' : 'text-emerald-600'}`}>
+                    outcome: {e.postResult}
+                  </p>
+                )}
+                {e.status === 'open' && (
+                  <Button size="sm" variant="outline" onClick={() => { setClosePrompt(e); setPostResult(''); setCloseStatus('succeeded'); }}>
+                    <CheckCircle2 className="h-3.5 w-3.5 mr-1" /> Close with outcome
+                  </Button>
+                )}
+              </CardContent>
+            </Card>
+          ))}
+        </div>
+      )}
+
+      <Dialog open={closePrompt != null} onOpenChange={(open) => { if (!open) setClosePrompt(null); }}>
+        <DialogContent>
+          <DialogHeader><DialogTitle>Close the decision loop</DialogTitle></DialogHeader>
+          <p className="text-sm text-muted-foreground">
+            &ldquo;{closePrompt?.decision}&rdquo; on metric <b>{closePrompt?.metric}</b>
+          </p>
+          <div className="space-y-3">
+            <div>
+              <Label>Outcome</Label>
+              <Select value={closeStatus} onValueChange={setCloseStatus}>
+                <SelectTrigger><SelectValue /></SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="succeeded">succeeded</SelectItem>
+                  <SelectItem value="failed">failed</SelectItem>
+                  <SelectItem value="superseded">superseded</SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
+            <div>
+              <Label htmlFor="post-result">What actually happened</Label>
+              <Input id="post-result" value={postResult} onChange={(ev) => setPostResult(ev.target.value)} placeholder="Reply rate recovered to 8% after the copy change" autoFocus />
+            </div>
+          </div>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setClosePrompt(null)}>Cancel</Button>
+            <Button disabled={!postResult.trim() || busy} onClick={submitClose}>{busy ? <Loader2 className="h-4 w-4 animate-spin" /> : 'Record outcome'}</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }

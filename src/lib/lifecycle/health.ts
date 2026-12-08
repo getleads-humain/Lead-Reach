@@ -136,19 +136,31 @@ async function scoreSupport(accountId: string): Promise<HealthComponentScore> {
   return { score: clamp(score), evidence: notes.join(', ') };
 }
 
-/** Relationship sentiment (10%): CSAT/NPS from resolved cases, collected
- *  feedback and advocacy signals. */
+/** Relationship sentiment (10%): CSAT/NPS + classified reply sentiment.
+ *  Reply sentiment comes from the deterministic Liaison classifier stored on
+ *  outreach rows (positive 90 / neutral 50 / negative 15) over the last 90d,
+ *  blended with CSAT where available (doc Gap 9: sentiment was CSAT-only). */
 async function scoreSentiment(accountId: string): Promise<HealthComponentScore> {
-  const cases = await db.supportCase.findMany({ where: { accountId, csat: { not: null } } });
-  const feedbackEvents = await db.lifecycleEvent.findMany({
-    where: { accountId, eventType: 'feedback_collected' },
-    select: { payload: true },
-    orderBy: { createdAt: 'desc' },
-    take: 20,
-  });
-  const advocacy = await db.lifecycleEvent.count({
-    where: { accountId, eventType: { in: ['advocacy_approved', 'renewal_accepted'] } },
-  });
+  const [cases, feedbackEvents, advocacy, replies] = await Promise.all([
+    db.supportCase.findMany({ where: { accountId, csat: { not: null } }, select: { csat: true } }),
+    db.lifecycleEvent.findMany({
+      where: { accountId, eventType: 'feedback_collected' },
+      select: { payload: true },
+      orderBy: { createdAt: 'desc' },
+      take: 20,
+    }),
+    db.lifecycleEvent.count({
+      where: { accountId, eventType: { in: ['advocacy_approved', 'renewal_accepted'] } },
+    }),
+    db.outreach.findMany({
+      where: {
+        lead: { accountId },
+        repliedAt: { gte: new Date(Date.now() - 90 * DAY) },
+        replySentiment: { not: null },
+      },
+      select: { replySentiment: true },
+    }),
+  ]);
   const feedbackScores: number[] = [];
   for (const f of feedbackEvents) {
     try {
@@ -156,19 +168,29 @@ async function scoreSentiment(accountId: string): Promise<HealthComponentScore> 
       if (typeof parsed.csat === 'number') feedbackScores.push(parsed.csat);
     } catch { /* ignore malformed payloads */ }
   }
-  if (cases.length === 0 && feedbackScores.length === 0 && advocacy === 0) {
-    return { score: 50, evidence: 'No CSAT/NPS responses yet — neutral default. Voice agent can collect feedback.' };
+
+  if (cases.length === 0 && feedbackScores.length === 0 && advocacy === 0 && replies.length === 0) {
+    return { score: 50, evidence: 'No sentiment signals yet — CSAT (Voice), reply classification (Liaison) or advocacy events feed this component.' };
   }
-  let score = 50;
   const notes: string[] = [];
-  const allScores = [...cases.map((c) => c.csat ?? 3), ...feedbackScores];
-  if (allScores.length) {
-    const avg = allScores.reduce((a, b) => a + b, 0) / allScores.length;
-    score = clamp(((avg - 1) / 4) * 100);
-    notes.push(`avg CSAT ${avg.toFixed(1)}/5 over ${allScores.length} response(s)`);
+  const parts: number[] = [];
+
+  const csatAll = [...cases.map((c) => c.csat ?? 3), ...feedbackScores];
+  if (csatAll.length) {
+    const avg = csatAll.reduce((a, b) => a + b, 0) / csatAll.length;
+    parts.push(((avg - 1) / 4) * 100);
+    notes.push(`avg CSAT ${avg.toFixed(1)}/5 over ${csatAll.length} response(s)`);
   }
-  if (advocacy > 0) { score = clamp(score + 10); notes.push('advocacy/renewal goodwill on record'); }
-  return { score, evidence: notes.join('; ') || 'No sentiment signals' };
+  if (replies.length) {
+    const avgReply = replies.reduce((a, r) => a + (r.replySentiment === 'positive' ? 90 : r.replySentiment === 'negative' ? 15 : 50), 0) / replies.length;
+    parts.push(avgReply);
+    const pos = replies.filter((r) => r.replySentiment === 'positive').length;
+    const neg = replies.filter((r) => r.replySentiment === 'negative').length;
+    notes.push(`${replies.length} classified repl${replies.length === 1 ? 'y' : 'ies'} (90d): ${pos} positive, ${neg} negative`);
+  }
+  let score = parts.length ? parts.reduce((a, b) => a + b, 0) / parts.length : 50;
+  if (advocacy > 0) { score += 10; notes.push('advocacy/renewal goodwill on record'); }
+  return { score: clamp(score), evidence: notes.join('; ') || 'No sentiment signals' };
 }
 
 /** Commercial stability (10%): contract status + renewal proximity + payment health. */
@@ -196,25 +218,59 @@ async function scoreCommercial(accountId: string): Promise<HealthComponentScore>
   return { score: clamp(score), evidence: notes.join(', ') };
 }
 
-/** External risk (5%, inverse): adverse research signals. */
+/** External risk (5%, inverse): adverse research signals (Sage / Pulse).
+ *  Reads `external_signal` lifecycle events — funding stalls, layoffs,
+ *  leadership changes, acquisitions, competitor moves — with 90-day decay:
+ *  a fresh adverse signal costs 35 points, fading linearly to zero at 90d.
+ *  Positive signals (funding round, expansion news) add back up to 10. */
 async function scoreExternalRisk(accountId: string): Promise<HealthComponentScore> {
-  // Sources of external risk signals: account-level "risk" lifecycle events
-  // recorded by Sage/Return research (e.g. funding stall, layoffs, competitor).
-  const riskEvents = await db.lifecycleEvent.findMany({
-    where: {
-      accountId,
-      eventType: { in: ['health_changed', 'churn_recorded', 'win_back_initiated'] },
-    },
-    orderBy: { createdAt: 'desc' },
-    take: 5,
-  });
-  const recentChurnSignal = riskEvents.find(
-    (e) => e.eventType === 'churn_recorded' && Date.now() - e.createdAt.getTime() < 90 * DAY,
-  );
-  if (recentChurnSignal) {
-    return { score: 40, evidence: 'Recent churn signal on record — re-validate the relationship before expansion motions.' };
+  const since = new Date(Date.now() - 90 * DAY);
+  const [signals, churnSignals] = await Promise.all([
+    db.lifecycleEvent.findMany({
+      where: { accountId, eventType: 'external_signal', createdAt: { gte: since } },
+      select: { payload: true, createdAt: true },
+      orderBy: { createdAt: 'desc' },
+      take: 20,
+    }),
+    db.lifecycleEvent.findFirst({
+      where: { accountId, eventType: 'churn_recorded', createdAt: { gte: new Date(Date.now() - 90 * DAY) } },
+      select: { id: true },
+    }),
+  ]);
+
+  const notes: string[] = [];
+  let score = 100;
+  let adverseCount = 0;
+  let positiveCount = 0;
+  for (const s of signals) {
+    let parsed: { signalType?: string; direction?: string; note?: string } = {};
+    try { parsed = JSON.parse(s.payload ?? '{}') as typeof parsed; } catch { /* ignore */ }
+    const direction = parsed.direction ?? (parsed.signalType && ['funding_stall', 'layoffs', 'leadership_change', 'acquisition', 'competitor_move', 'regulatory'].includes(parsed.signalType) ? 'risk' : 'info');
+    if (direction !== 'risk' && direction !== 'positive') continue;
+    // Linear decay: full weight when fresh, zero at 90 days.
+    const ageDays = (Date.now() - s.createdAt.getTime()) / DAY;
+    const weight = Math.max(0, 1 - ageDays / 90);
+    if (direction === 'risk') {
+      adverseCount++;
+      score -= 35 * weight;
+      notes.push(`${parsed.signalType ?? 'risk'}: ${(parsed.note ?? '').slice(0, 60)}${ageDays < 1 ? ' (new)' : ` (${Math.round(ageDays)}d ago)`}`);
+    } else {
+      positiveCount++;
+      score += 5 * weight;
+      notes.push(`${parsed.signalType ?? 'positive'}: ${(parsed.note ?? '').slice(0, 60)}`);
+    }
   }
-  return { score: 100, evidence: 'No adverse external signals recorded. Sage research can monitor funding/leadership/competitor moves.' };
+  if (churnSignals) {
+    score -= 30;
+    notes.push('recent churn signal on record — re-validate before expansion motions');
+  }
+  if (adverseCount === 0 && positiveCount === 0 && !churnSignals) {
+    return { score: 100, evidence: 'No external signals recorded. Record Sage research via Pulse → record external signal so funding/leadership/competitor risk is monitored.' };
+  }
+  return {
+    score: clamp(score),
+    evidence: notes.length ? notes.slice(0, 5).join('; ') : 'Signals on record (aged out of the 90d window)',
+  };
 }
 
 function deriveState(overall: number, accountState: string, prevState: string | null, renewalSoon: boolean, expandedRecently: boolean): HealthState {

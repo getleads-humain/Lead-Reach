@@ -30,7 +30,13 @@ import { convertWonLead, backfillWonLeads } from './conversion';
 import { generateValueProofPack } from './value-proof';
 import { computeLifecycleMetrics } from './metrics';
 import { triggerPlaybook } from './playbooks';
-import { normalizeDomain, SUPPORT_SLA_HOURS, type AgentActionResult, type LifecycleAgentSlug } from './types';
+import { updateOpportunity, createOpportunity } from './opportunities';
+import { updateContract } from './contracts';
+import { classifySentiment } from './sentiment';
+import {
+  normalizeDomain, SUPPORT_SLA_HOURS, EXTERNAL_SIGNAL_TYPES, ADVERSE_SIGNAL_TYPES,
+  type AgentActionResult, type LifecycleAgentSlug,
+} from './types';
 
 // ── Registry (drives the UI) ─────────────────────────────────────────────
 
@@ -81,6 +87,7 @@ export const LIFECYCLE_AGENTS: LifecycleAgentDef[] = [
     actions: [
       { action: 'meeting_brief', label: 'Generate meeting brief', description: 'Real account/lead research turned into a meeting brief: attendees, context, talking points, objections, next steps.', requiresAccountId: true },
       { action: 'log_meeting', label: 'Log a meeting', description: 'Record a held meeting with its commitments so the account timeline stays complete.', requiresAccountId: true, params: { summary: 'What was discussed', commitments: 'Commitment 1; Commitment 2' } },
+      { action: 'log_reply', label: 'Log & classify a reply', description: 'Record an inbound reply on an outreach message. The deterministic lexicon classifier labels it positive/neutral/negative and the sentiment health component updates immediately.', requiresAccountId: false, params: { outreachId: 'Outreach ID', replyText: 'The reply text' } },
     ],
   },
   {
@@ -89,6 +96,8 @@ export const LIFECYCLE_AGENTS: LifecycleAgentDef[] = [
     actions: [
       { action: 'mutual_action_plan', label: 'Build mutual action plan', description: 'Create a MAP for the account\u2019s open opportunity: sequenced steps with owners and dates, stored on the opportunity.', requiresAccountId: true },
       { action: 'build_proposal', label: 'Draft a proposal', description: 'Value case + pricing options built from real account evidence. Routes to the approval inbox (pricing needs a human).', requiresAccountId: true },
+      { action: 'create_opportunity', label: 'Create an opportunity', description: 'Open a pipeline opportunity for this account at any stage (discovery → negotiation) with amount, probability and next step.', requiresAccountId: true, params: { name: 'Opportunity name', stage: 'discovery | qualification | proposal | negotiation', amount: 'e.g. 24000', probability: '0-100', nextStep: 'e.g. Security review call' } },
+      { action: 'update_opportunity', label: 'Update an opportunity', description: 'Advance stage, set amount/probability, record competitor and loss reason. Won/lost discipline: losses require a reason (honest loss capture).', requiresAccountId: false, params: { opportunityId: 'Opportunity ID', stage: 'discovery | qualification | proposal | negotiation | won | lost', amount: 'e.g. 36000', probability: '0-100', competitor: 'e.g. Apollo.io', lossReason: 'Required when marking lost', nextStep: 'Next step' } },
     ],
   },
   {
@@ -97,6 +106,7 @@ export const LIFECYCLE_AGENTS: LifecycleAgentDef[] = [
     actions: [
       { action: 'convert_lead', label: 'Convert won lead → customer', description: 'Full handoff: account (identity-resolved), buying committee, opportunity, contract, onboarding plan.', requiresAccountId: false, params: { leadId: 'Lead ID from the Leads section' } },
       { action: 'backfill', label: 'Backfill all won leads', description: 'Scan every closed_won lead without an account and run the handoff. Safe to re-run (idempotent).', requiresAccountId: false },
+      { action: 'update_contract', label: 'Update a contract', description: 'Status transitions (active → renewing → renewed/expired/cancelled), signed value, renewal date, billing cycle. Account MRR syncs to the signed value automatically.', requiresAccountId: false, params: { contractId: 'Contract ID', status: 'active | renewing | renewed | expired | cancelled', value: 'Signed value', renewalDate: 'YYYY-MM-DD', autoRenew: 'true | false' } },
     ],
   },
   {
@@ -129,6 +139,7 @@ export const LIFECYCLE_AGENTS: LifecycleAgentDef[] = [
     actions: [
       { action: 'health_sweep', label: 'Health sweep (all accounts)', description: 'Recompute the 7-component health model for every account, with evidence and recommended actions.', requiresAccountId: false },
       { action: 'explain_health', label: 'Explain this account\u2019s health', description: 'Latest snapshot with the full component breakdown and evidence strings.', requiresAccountId: true },
+      { action: 'record_external_signal', label: 'Record an external signal', description: 'Log Sage research findings — funding, layoffs, leadership changes, acquisitions, competitor moves — feeding the external-risk health component with 90-day decay.', requiresAccountId: true, params: { signalType: 'funding_round | funding_stall | layoffs | leadership_change | acquisition | competitor_move | regulatory | expansion_news | product_launch | other', direction: 'risk | positive | info', note: 'What was observed', sourceUrl: 'https://…' } },
     ],
   },
   {
@@ -162,6 +173,7 @@ export const LIFECYCLE_AGENTS: LifecycleAgentDef[] = [
     actions: [
       { action: 'compute_metrics', label: 'Compute the metrics suite', description: 'Acquisition, customer and guardrail metrics with denominators and cohort windows (doc §9).', requiresAccountId: false },
       { action: 'record_decision', label: 'Record a decision', description: 'Add a decision-ledger entry: metric, threshold, decision, owner, expected outcome.', requiresAccountId: false, params: { metric: 'e.g. win_rate', threshold: 'e.g. < 20%', decision: 'What was decided', owner: 'Accountable person', expectedOutcome: 'What should happen' } },
+      { action: 'update_decision_outcome', label: 'Close a decision with its outcome', description: 'Fill the post-result on a ledger entry (succeeded / failed / superseded) — the feedback loop the decision ledger was missing.', requiresAccountId: false, params: { entryId: 'Ledger entry ID', postResult: 'What actually happened', status: 'succeeded | failed | superseded' } },
       { action: 'audit_provenance', label: 'Audit data provenance', description: 'Coverage check: leads with source attribution, accounts with domains, verified people, decisions with provenance.', requiresAccountId: false },
     ],
   },
@@ -365,6 +377,49 @@ export async function executeLifecycleAction(
           followUp: commitments.length ? 'Follow up on the commitments before the next meeting.' : 'Add commitments so follow-ups are accountable.',
         };
       }
+      case 'liaison.log_reply': {
+        const outreachId = params.outreachId?.trim();
+        const replyText = params.replyText?.trim();
+        if (!outreachId || !replyText) {
+          return { ok: false, agent: 'liaison', action, summary: 'outreachId and replyText are required', error: 'Missing params' };
+        }
+        const outreach = await db.outreach.findUnique({ where: { id: outreachId }, include: { lead: { select: { accountId: true, companyName: true } } } });
+        if (!outreach) return { ok: false, agent: 'liaison', action, summary: 'Outreach not found', error: 'Outreach not found' };
+        const classification = classifySentiment(replyText);
+        await db.outreach.update({
+          where: { id: outreachId },
+          data: {
+            status: 'replied',
+            repliedAt: outreach.repliedAt ?? new Date(),
+            replySummary: replyText.slice(0, 500),
+            replySentiment: classification.sentiment,
+          },
+        });
+        await recordEvent({
+          eventType: 'reply_classified',
+          accountId: outreach.lead.accountId,
+          entityType: 'lead',
+          entityId: outreach.leadId,
+          actorType: 'user',
+          actorId: 'liaison',
+          summary: `Reply from ${outreach.lead.companyName} classified ${classification.sentiment} (${classification.score > 0 ? '+' : ''}${classification.score})${classification.matched.length ? ` — matched: ${classification.matched.slice(0, 4).join(', ')}` : ''}`,
+          payload: { outreachId, sentiment: classification.sentiment, score: classification.score, matched: classification.matched },
+        });
+        // Sentiment feeds health — recompute if the lead belongs to an account.
+        if (outreach.lead.accountId) {
+          await computeHealthSnapshot(outreach.lead.accountId, actor);
+        }
+        return {
+          ok: true, agent: 'liaison', action,
+          summary: `Reply recorded and classified ${classification.sentiment} (${classification.score > 0 ? '+' : ''}${classification.score}).${outreach.lead.accountId ? ' Sentiment health component recomputed.' : ''}`,
+          data: { outreachId, sentiment: classification.sentiment, score: classification.score, matched: classification.matched },
+          followUp: classification.sentiment === 'positive'
+            ? 'Positive reply — propose the next step (meeting or demo) while intent is warm.'
+            : classification.sentiment === 'negative'
+              ? 'Negative reply — respect the signal; check the suppression ledger if they asked to stop.'
+              : undefined,
+        };
+      }
 
       // ── DealDesk ────────────────────────────────────────────────────
       case 'dealdesk.mutual_action_plan': {
@@ -450,6 +505,57 @@ export async function executeLifecycleAction(
           followUp: 'Review the proposal in the Approvals tab.',
         };
       }
+      case 'dealdesk.create_opportunity': {
+        const accountId = params.accountId;
+        const name = params.name?.trim();
+        if (!name) return { ok: false, agent: 'dealdesk', action, summary: 'An opportunity name is required', error: 'Missing name' };
+        const result = await createOpportunity({
+          accountId,
+          name,
+          problem: params.problem || null,
+          stage: params.stage,
+          amount: params.amount ? Number(params.amount) : null,
+          probability: params.probability ? Number(params.probability) : null,
+          competitor: params.competitor || null,
+          nextStep: params.nextStep || null,
+        }, actor);
+        if (!result.ok || !result.opportunity) {
+          return { ok: false, agent: 'dealdesk', action, summary: result.reason ?? 'Create failed', error: result.reason };
+        }
+        return {
+          ok: true, agent: 'dealdesk', action,
+          summary: `Opportunity "${result.opportunity.name}" created at ${result.opportunity.stage} ($${result.opportunity.amount.toLocaleString()}, ${result.opportunity.probability}%).`,
+          data: { opportunity: result.opportunity },
+          followUp: 'Track it in the Pipeline tab; advance stages as evidence accumulates.',
+        };
+      }
+      case 'dealdesk.update_opportunity': {
+        const opportunityId = params.opportunityId?.trim();
+        if (!opportunityId) return { ok: false, agent: 'dealdesk', action, summary: 'opportunityId is required', error: 'Missing opportunityId' };
+        const result = await updateOpportunity({
+          opportunityId,
+          ...(params.stage ? { stage: params.stage } : {}),
+          ...(params.amount !== undefined && params.amount !== '' ? { amount: Number(params.amount) } : {}),
+          ...(params.probability !== undefined && params.probability !== '' ? { probability: Number(params.probability) } : {}),
+          ...(params.competitor !== undefined ? { competitor: params.competitor } : {}),
+          ...(params.lossReason !== undefined ? { lossReason: params.lossReason } : {}),
+          ...(params.nextStep !== undefined ? { nextStep: params.nextStep } : {}),
+        }, actor);
+        if (!result.ok || !result.opportunity) {
+          return { ok: false, agent: 'dealdesk', action, summary: result.reason ?? 'Update failed', error: result.reason };
+        }
+        const opp = result.opportunity;
+        return {
+          ok: true, agent: 'dealdesk', action,
+          summary: `${opp.name}: ${result.reason} — $${opp.amount.toLocaleString()}, ${opp.probability}%${opp.competitor ? `, competitor ${opp.competitor}` : ''}${opp.lossReason ? `, loss: ${opp.lossReason}` : ''}.`,
+          data: { opportunity: opp },
+          followUp: opp.stage === 'won'
+            ? 'Won — run Relay convert/handoff so the customer graph is created.'
+            : opp.stage === 'lost'
+              ? 'Lost — loss reason recorded for honest win-back evaluation later.'
+              : undefined,
+        };
+      }
 
       // ── Relay ───────────────────────────────────────────────────────
       case 'relay.convert_lead': {
@@ -471,6 +577,32 @@ export async function executeLifecycleAction(
           ok: true, agent: 'relay', action,
           summary: `Backfill complete: ${result.converted}/${result.scanned} won lead(s) converted.`,
           data: result as unknown as Record<string, unknown>,
+        };
+      }
+      case 'relay.update_contract': {
+        const contractId = params.contractId?.trim();
+        if (!contractId) return { ok: false, agent: 'relay', action, summary: 'contractId is required', error: 'Missing contractId' };
+        const renewalDate = params.renewalDate?.trim();
+        const result = await updateContract({
+          contractId,
+          ...(params.status ? { status: params.status } : {}),
+          ...(params.value !== undefined && params.value !== '' ? { value: Number(params.value) } : {}),
+          ...(renewalDate ? { renewalDate: new Date(renewalDate) } : {}),
+          ...(params.autoRenew !== undefined && params.autoRenew !== '' ? { autoRenew: params.autoRenew === 'true' } : {}),
+        }, actor);
+        if (!result.ok || !result.contract) {
+          return { ok: false, agent: 'relay', action, summary: result.reason ?? 'Update failed', error: result.reason };
+        }
+        const c = result.contract;
+        return {
+          ok: true, agent: 'relay', action,
+          summary: `${c.name}: ${result.reason} — $${c.value.toLocaleString()} / ${c.billingCycle}, renews ${c.renewalDate ? new Date(c.renewalDate).toLocaleDateString() : 'n/a'}${result.accountMrrSynced != null ? `, account MRR synced to $${result.accountMrrSynced.toLocaleString()}/mo` : ''}.`,
+          data: { contract: c, accountMrrSynced: result.accountMrrSynced ?? null },
+          followUp: c.status === 'cancelled' || c.status === 'expired'
+            ? 'Commercial relationship ended — consider the churn state transition (requires approval).'
+            : c.status === 'renewing'
+              ? 'Renewal window — generate the value proof pack and confirm terms.'
+              : undefined,
         };
       }
 
@@ -718,6 +850,42 @@ export async function executeLifecycleAction(
             recommendedPlaybook: snap.recommendedPlaybook,
             computedAt: snap.computedAt.toISOString(),
           },
+        };
+      }
+      case 'pulse.record_external_signal': {
+        const accountId = params.accountId;
+        const account = await db.account.findUnique({ where: { id: accountId } });
+        if (!account) return { ok: false, agent: 'pulse', action, summary: 'Account not found', error: 'Account not found' };
+        const signalType = params.signalType?.trim() || 'other';
+        if (!EXTERNAL_SIGNAL_TYPES.includes(signalType as (typeof EXTERNAL_SIGNAL_TYPES)[number])) {
+          return { ok: false, agent: 'pulse', action, summary: `signalType must be one of ${EXTERNAL_SIGNAL_TYPES.join(' | ')}`, error: 'Invalid signalType' };
+        }
+        const note = params.note?.trim();
+        if (!note) return { ok: false, agent: 'pulse', action, summary: 'A note describing the observation is required (evidence-first)', error: 'Missing note' };
+        const direction =
+          params.direction === 'positive' ? 'positive' :
+          params.direction === 'info' ? 'info' :
+          params.direction === 'risk' ? 'risk' :
+          (ADVERSE_SIGNAL_TYPES.has(signalType) ? 'risk' : 'info');
+        await recordEvent({
+          eventType: 'external_signal',
+          accountId,
+          entityType: 'account',
+          entityId: accountId,
+          actorType: actor.actorType,
+          actorId: actor.actorId ?? 'pulse',
+          summary: `External signal (${signalType}, ${direction}) for ${account.name}: ${note.slice(0, 180)}`,
+          payload: { signalType, direction, note: note.slice(0, 500), sourceUrl: params.sourceUrl?.trim() || null },
+        });
+        const snapshot = await computeHealthSnapshot(accountId, actor);
+        return {
+          ok: true, agent: 'pulse', action,
+          summary: `Signal recorded (${signalType}, ${direction}). Health recomputed: ${snapshot ? `${snapshot.state} (${snapshot.overall}) — external risk component: ${snapshot.components.externalRisk.score}` : 'n/a'}.`,
+          data: {
+            signalType, direction,
+            externalRisk: snapshot ? { score: snapshot.components.externalRisk.score, evidence: snapshot.components.externalRisk.evidence } : null,
+          },
+          followUp: direction === 'risk' ? 'Risk signal — review the health breakdown and consider the save playbook before the renewal window.' : undefined,
         };
       }
 
@@ -974,6 +1142,39 @@ export async function executeLifecycleAction(
           ok: true, agent: 'steward', action,
           summary: 'Decision recorded in the ledger.',
           data: { entryId: entry.id },
+        };
+      }
+      case 'steward.update_decision_outcome': {
+        const entryId = params.entryId?.trim();
+        const postResult = params.postResult?.trim();
+        const status = params.status?.trim() || 'succeeded';
+        if (!entryId || !postResult) {
+          return { ok: false, agent: 'steward', action, summary: 'entryId and postResult are required', error: 'Missing params' };
+        }
+        if (!['succeeded', 'failed', 'superseded', 'open'].includes(status)) {
+          return { ok: false, agent: 'steward', action, summary: 'status must be succeeded | failed | superseded | open', error: 'Invalid status' };
+        }
+        const existing = await db.decisionLedgerEntry.findUnique({ where: { id: entryId } });
+        if (!existing) return { ok: false, agent: 'steward', action, summary: 'Ledger entry not found', error: 'Not found' };
+        const updated = await db.decisionLedgerEntry.update({
+          where: { id: entryId },
+          data: { postResult: postResult.slice(0, 1000), status },
+        });
+        await recordEvent({
+          eventType: 'decision_outcome_updated',
+          accountId: updated.accountId,
+          entityType: 'decision',
+          entityId: updated.id,
+          actorType: 'user',
+          actorId: 'steward',
+          summary: `Decision outcome recorded on "${updated.metric}": ${status} — ${postResult.slice(0, 150)}`,
+          payload: { status, postResult: postResult.slice(0, 500) },
+        });
+        return {
+          ok: true, agent: 'steward', action,
+          summary: `Decision on "${updated.metric}" closed as ${status}.`,
+          data: { entryId: updated.id, status: updated.status },
+          followUp: status === 'failed' ? 'Failed decision — record a corrective decision so the ledger shows what changed.' : undefined,
         };
       }
       case 'steward.audit_provenance': {

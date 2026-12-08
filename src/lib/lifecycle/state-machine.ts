@@ -71,13 +71,17 @@ export interface ApplyTransitionResult {
 /**
  * Apply a lifecycle state transition. If the transition requires human
  * approval (churn, expansion, opt-out), an ApprovalRequest is created
- * instead and the state only changes once it is approved.
+ * instead and the state only changes once it is approved — at which point
+ * the approval executor re-invokes this function with viaApproval=true so
+ * the already-human-approved transition applies WITHOUT re-queueing itself
+ * (fixes the approval → re-approval infinite loop).
  */
 export async function applyAccountTransition(
   accountId: string,
   to: string,
   actor: { actorType: 'user' | 'agent' | 'system'; actorId?: string | null },
   note?: string,
+  options: { viaApproval?: boolean } = {},
 ): Promise<ApplyTransitionResult> {
   const account = await db.account.findUnique({ where: { id: accountId } });
   if (!account) return { ok: false, reason: 'Account not found' };
@@ -85,7 +89,7 @@ export async function applyAccountTransition(
   const check = checkTransition(account.state, to);
   if (!check.valid) return { ok: false, reason: check.reason };
 
-  if (check.requiresApproval) {
+  if (check.requiresApproval && !options.viaApproval) {
     const approval = await db.approvalRequest.create({
       data: {
         actionType: to === 'churned' ? 'stage_transition' : to === 'opted_out' ? 'data_deletion' : 'expansion_offer',

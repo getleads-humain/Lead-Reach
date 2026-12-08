@@ -202,6 +202,7 @@ model Account {
   healthSnapshots CustomerHealthSnapshot[]
   events        LifecycleEvent[] @relation("AccountEvents")
   consents      ConsentRecord[]
+  decisionLedgerEntries DecisionLedgerEntry[]
 
   @@unique([domain])
   @@index([state])
@@ -501,6 +502,7 @@ model DecisionLedgerEntry {
   expectedOutcome String?
   postResult  String?  // filled after the decision plays out
   accountId   String?
+  account     Account?  @relation(fields: [accountId], references: [id], onDelete: SetNull)
   // open, succeeded, failed, superseded
   status      String   @default("open")
   createdAt   DateTime @default(now())
