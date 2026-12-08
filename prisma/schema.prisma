@@ -522,7 +522,11 @@ model Outreach {
   sentAt      DateTime?
   openedAt    DateTime?
   repliedAt   DateTime?
-  
+  // Reply intelligence (Liaison): excerpt of the inbound reply + deterministic
+  // lexicon classification feeding the sentiment health component.
+  replySummary  String?  // first ~500 chars of the reply
+  replySentiment String? // positive | neutral | negative
+
   createdAt   DateTime @default(now())
   updatedAt   DateTime @updatedAt
 }

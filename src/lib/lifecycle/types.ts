@@ -90,15 +90,22 @@ export const LIFECYCLE_EVENT_TYPES = [
   'support_case_opened', 'support_case_resolved', 'support_case_escalated',
   // health
   'health_changed',
+  // external intelligence (Sage research / Pulse monitoring)
+  'external_signal',
+  // reply intelligence (Liaison)
+  'reply_classified',
   // retention
   'renewal_planning_started', 'renewal_accepted', 'expansion_proposed', 'expansion_accepted',
   'advocacy_requested', 'advocacy_approved', 'churn_recorded', 'win_back_initiated', 'win_back_accepted',
   'feedback_collected',
   // governance
   'playbook_triggered', 'approval_requested', 'approval_decided', 'decision_recorded',
+  'decision_outcome_updated',
   'value_proof_generated', 'data_exported', 'data_deleted',
   // pipeline (lead stage mirrors so the account timeline is complete)
   'lead_stage_changed', 'account_state_changed',
+  // commercial record updates (DealDesk / Relay editors)
+  'opportunity_updated', 'contract_updated',
 ] as const;
 export type LifecycleEventType = (typeof LIFECYCLE_EVENT_TYPES)[number];
 
@@ -129,6 +136,30 @@ export type ConsentChannel = (typeof CONSENT_CHANNELS)[number];
 export const SUPPORT_SLA_HOURS: Record<string, number> = {
   low: 48, normal: 24, high: 8, urgent: 2,
 };
+
+// ── External risk signals (Sage research → Pulse health, doc §8 table) ──
+export const EXTERNAL_SIGNAL_TYPES = [
+  'funding_round', 'funding_stall', 'layoffs', 'leadership_change', 'acquisition',
+  'competitor_move', 'regulatory', 'expansion_news', 'product_launch', 'other',
+] as const;
+export type ExternalSignalType = (typeof EXTERNAL_SIGNAL_TYPES)[number];
+
+// Which signal types count as adverse for the (inverse) external-risk component.
+export const ADVERSE_SIGNAL_TYPES: ReadonlySet<string> = new Set([
+  'funding_stall', 'layoffs', 'leadership_change', 'acquisition', 'competitor_move', 'regulatory',
+]);
+
+// ── Opportunity stages (DealDesk, doc §4.2 Conversation→Commercial) ──────
+export const OPPORTUNITY_STAGES = [
+  'discovery', 'qualification', 'proposal', 'negotiation', 'won', 'lost',
+] as const;
+export type OpportunityStage = (typeof OPPORTUNITY_STAGES)[number];
+
+// ── Contract statuses (Relay, doc §5.2 #5) ───────────────────────────────
+export const CONTRACT_STATUSES = [
+  'draft', 'active', 'renewing', 'renewed', 'expired', 'cancelled',
+] as const;
+export type ContractStatus = (typeof CONTRACT_STATUSES)[number];
 
 // ── Helper: normalize a website URL to a bare domain ─────────────────────
 export function normalizeDomain(website: string | null | undefined): string | null {

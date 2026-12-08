@@ -12,6 +12,7 @@
 import { db } from '@/lib/db';
 import { ACCOUNT_STATES, APPROVED_TRANSITIONS, type AccountState } from './types';
 import { recordEvent } from './events';
+import { upsertSuppression } from './consent';
 
 export interface TransitionCheck {
   valid: boolean;
@@ -136,5 +137,57 @@ export async function applyAccountTransition(
     summary: `Account ${account.name}: ${account.state} → ${to}${note ? ` (${note})` : ''}`,
     payload: { from: account.state, to },
   });
+
+  // ── Two-way sync (doc Gap 10): the customer graph and the lead pipeline
+  //    must never disagree. Churn closes linked leads; opt-out suppresses
+  //    every known contact identifier immediately.
+  if (to === 'churned') {
+    const linkedLeads = await db.lead.findMany({
+      where: {
+        accountId,
+        stage: { notIn: ['closed_won', 'closed_lost'] },
+      },
+      select: { id: true, companyName: true, stage: true },
+    });
+    for (const lead of linkedLeads) {
+      await db.lead.update({ where: { id: lead.id }, data: { stage: 'closed_lost' } });
+      await recordEvent({
+        eventType: 'lead_stage_changed',
+        accountId,
+        entityType: 'lead',
+        entityId: lead.id,
+        actorType: 'system',
+        actorId: 'state-machine',
+        summary: `Lead "${lead.companyName}" ${lead.stage} → closed_lost (account churned)`,
+        payload: { from: lead.stage, to: 'closed_lost', cause: 'account_churned' },
+      });
+    }
+  }
+  if (to === 'opted_out') {
+    const [people, accountRow] = await Promise.all([
+      db.person.findMany({ where: { accountId }, select: { email: true, phone: true } }),
+      db.account.findUnique({ where: { id: accountId }, select: { domain: true } }),
+    ]);
+    const suppressed: string[] = [];
+    for (const p of people) {
+      if (p.email) { await upsertSuppression(p.email, 'email', 'opt_out', 'account-opt-out'); suppressed.push(p.email); }
+      if (p.phone) { await upsertSuppression(p.phone, 'phone', 'opt_out', 'account-opt-out'); suppressed.push(p.phone); }
+    }
+    if (accountRow?.domain) {
+      await upsertSuppression(accountRow.domain, 'domain', 'opt_out', 'account-opt-out');
+      suppressed.push(accountRow.domain);
+    }
+    await recordEvent({
+      eventType: 'customer_opted_out',
+      accountId,
+      entityType: 'account',
+      entityId: accountId,
+      actorType: 'system',
+      actorId: 'state-machine',
+      summary: `Account ${account.name} opted out — ${suppressed.length} identifier(s) suppressed globally`,
+      payload: { suppressed },
+    });
+  }
+
   return { ok: true, state: to, reason: 'Transition applied' };
 }
