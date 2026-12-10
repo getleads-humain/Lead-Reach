@@ -53,12 +53,20 @@ export async function GET(request: NextRequest) {
       }
 
       // Determine pipeline status from agent tasks
+      // STALENESS GUARD (mirrors the single-campaign route): a 'running'
+      // task older than STALE_TASK_MS belongs to a dead run — never count
+      // it as running, or the campaigns grid polls a phantom pipeline
+      // forever.
+      const STALE_TASK_MS = 20 * 60 * 1000;
       const stages: Record<string, { status: string; progress: number }> = {};
       for (const stageName of pipelineStages) {
         const stageTasks = tasks.filter(t => t.agentName === stageName);
         const latestTask = stageTasks[stageTasks.length - 1];
         if (latestTask) {
-          stages[stageName] = { status: latestTask.status, progress: latestTask.progress };
+          const stale =
+            latestTask.status === 'running' &&
+            (!latestTask.startedAt || Date.now() - latestTask.startedAt.getTime() > STALE_TASK_MS);
+          stages[stageName] = { status: stale ? 'stale' : latestTask.status, progress: latestTask.progress };
         } else {
           stages[stageName] = { status: 'pending', progress: 0 };
         }
@@ -77,8 +85,14 @@ export async function GET(request: NextRequest) {
         pipelineStatus = 'completed';
       } else if (hasFailed && !hasRunning) {
         pipelineStatus = 'failed';
-      } else {
+      } else if (hasRunning) {
         pipelineStatus = 'running';
+      } else {
+        // Nothing actively running: finished if anything completed, dead
+        // if tasks went stale, else between stages.
+        const completedCount = stageStatuses.filter(s => s === 'completed').length;
+        const staleCount = stageStatuses.filter(s => s === 'stale').length;
+        pipelineStatus = completedCount > 0 ? 'completed' : staleCount > 0 ? 'failed' : 'running';
       }
 
       const overallProgress = Math.round(

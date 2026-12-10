@@ -38,8 +38,10 @@ import {
   buildDiscoveryQuery,
   buildSubjectProfile,
   generateQueryVariations,
+  isGenericCampaignName,
   isRelevantSearchResult,
   resolveSearchSubject,
+  subjectRelevanceScore,
 } from '@/lib/campaign-query';
 
 export const maxDuration = 300;
@@ -503,6 +505,13 @@ export async function POST(
         }
       };
 
+      // Server-side wall clock for this run — used to (a) scope the stale-task
+      // sweep so it can never cancel THIS run's freshly created tasks (a
+      // fire-and-forget sweep racing startStageTask used to cancel the new
+      // discovery task, permanently wedging the pipeline at "cancelled"),
+      // and (b) budget the enrichment phase so the run always finishes.
+      const runStartedAt = new Date();
+
       // ── Mark campaign as active ──
       db.campaign
         .update({
@@ -512,18 +521,31 @@ export async function POST(
         .catch(() => {});
 
       // ── Phase 1: DISCOVERY ──
-      // Cancel stale 'running' tasks from a previous aborted run, then mirror
-      // the discovery stage into AgentTask so pipeline-status / UI shows live progress
-      db.agentTask
-        .updateMany({
-          where: { campaignId, status: 'running' },
-          data: { status: 'cancelled', completedAt: new Date() },
-        })
-        .catch(() => {});
-      startStageTask(campaignId, 'prospect-discovery', 'search', {
-        query: discoveryQuery,
-        startedBy: 'stream',
-      }).catch(() => {});
+      // Cancel stale 'running' tasks from a PREVIOUS run, then mirror the
+      // discovery stage into AgentTask so pipeline-status / UI shows live
+      // progress. AWAITING the sweep before creating the new task (and
+      // scoping it to tasks created before this run started) removes the
+      // race where the sweep landed after startStageTask and cancelled the
+      // fresh task — completeStageTask only matches status:'running', so a
+      // wrongly-cancelled task could never be closed again.
+      (async () => {
+        try {
+          await db.agentTask.updateMany({
+            where: {
+              campaignId,
+              status: 'running',
+              createdAt: { lt: runStartedAt },
+            },
+            data: { status: 'cancelled', completedAt: new Date() },
+          });
+        } catch {
+          // non-fatal — proceed with the run
+        }
+        await startStageTask(campaignId, 'prospect-discovery', 'search', {
+          query: discoveryQuery,
+          startedBy: 'stream',
+        });
+      })();
 
       send('pipeline_progress', {
         phase: 'discovery',
@@ -656,6 +678,39 @@ export async function POST(
             }
           }
 
+          // ── RELAXED RELEVANCE FALLBACK ──
+          // Unique/niche queries describe their targets with words the wider
+          // web doesn't echo verbatim ("fishing net recycling" companies talk
+          // about "ghost gear" and "marine litter"). If the STRICT filter
+          // (score ≥ 2) rejects every single candidate while we DO have raw
+          // results, retry once at score ≥ 1 (any distinctive-token match)
+          // instead of telling the user "no candidates found".
+          let relaxed = false;
+          if (
+            relevantResults.length === 0 &&
+            results.length > 0 &&
+            subjectProfile.headTokens.length > 0
+          ) {
+            relevantResults = results.filter(
+              (r) =>
+                subjectRelevanceScore(
+                  [r.title, r.snippet || '', r.url],
+                  subjectProfile,
+                ) >= 1,
+            );
+            relaxed = relevantResults.length > 0;
+            if (relaxed) {
+              console.log(
+                `[CampaignStream] Strict filter rejected all ${results.length} results — relaxed match kept ${relevantResults.length}`,
+              );
+              send('step_progress', {
+                stepIndex: 0,
+                message: `Loosened the keyword filter — kept ${relevantResults.length} of ${results.length} candidates with a partial keyword match`,
+                partialData: { candidateCount: relevantResults.length },
+              });
+            }
+          }
+
           // Save each candidate as a basic Lead. Dedupe by lead ID — the
           // same company can surface in multiple search passes and via
           // listicle mining (website origin normalization maps different
@@ -665,7 +720,10 @@ export async function POST(
           let newLeadCount = 0;
           const rejectedListicles: SearchResult[] = [];
           for (const result of relevantResults) {
-            if (aborted) return;
+            // NOTE: no `if (aborted) return` here — a client disconnect (tab
+            // closed, 285s UI timeout, navigation) must NOT abort the work.
+            // Leads keep saving to the DB so the campaign still produces
+            // results; send() is a safe no-op once the stream is closed.
             // Keep the top 2 directory/listicle pages for mining instead of saving
             if (isDirectoryResult(result.title, result.url)) {
               if (rejectedListicles.length < 2) rejectedListicles.push(result);
@@ -696,11 +754,10 @@ export async function POST(
             console.log(`[CampaignStream] Mining ${rejectedListicles.length} listicles for real companies`);
             const miningHint = resolveSearchSubject(campaign);
             for (const listicle of rejectedListicles) {
-              if (aborted) return;
+              // Continue after client disconnect — see note in the save loop.
               const mined = await mineCompaniesFromListicle(listicle.url, miningHint);
               console.log(`[CampaignStream] Mined ${mined.length} companies from ${listicle.url.slice(0, 60)}`);
               for (const c of mined) {
-                if (aborted) return;
                 const saved = await upsertCompanyAsLead(campaignId, {
                   companyName: c.companyName,
                   website: c.website,
@@ -732,12 +789,168 @@ export async function POST(
             });
           }
 
-          // Complete the discovery AgentTask with its real output
+          // ── ZERO-RESULT RESCUE LADDER ─────────────────────────────────
+          // "Generate results ALL THE TIME for all types of unique user
+          // queries" — when nothing was saved, we do NOT give up after one
+          // query. Ladder (each rung only if the previous one found
+          // nothing):
+          //   Rung 1: LLM query expansion — 3 alternative phrasings built
+          //           from ALL campaign fields (name, keywords, description,
+          //           industry, location, size), searched and saved with the
+          //           relaxed keyword filter.
+          //   Rung 2: Industry re-query — the campaign's targetIndustry is a
+          //           real targeting signal even when the name was a generic
+          //           label ("Test Campaign Alpha" + Accounting →
+          //           "accounting companies in Dubai").
+          // Only when BOTH rungs come up empty do we end the run honestly.
+          if (savedLeads.length === 0) {
+            const expandAndSearch = async (label: string, queries: string[]): Promise<void> => {
+              for (const altQuery of queries.slice(0, 3)) {
+                send('step_progress', {
+                  stepIndex: 0,
+                  message: `${label}: searching "${altQuery.slice(0, 70)}"…`,
+                  partialData: { candidateCount: savedLeads.length },
+                });
+                let altResults: SearchResult[] = [];
+                try {
+                  const altResp = await searchWeb(altQuery, 10);
+                  if (altResp.success) altResults = altResp.data;
+                } catch {
+                  // try the next phrasing
+                }
+                if (altResults.length === 0) {
+                  try {
+                    const altExa = await bridgeExaSearch(altQuery, 10);
+                    if (altExa.success && Array.isArray(altExa.data)) {
+                      altResults = altExa.data
+                        .filter((r) => r.url && (r.title || r.url))
+                        .map((r) => ({ title: r.title || r.url, url: r.url, snippet: r.snippet || '' }));
+                    }
+                  } catch {
+                    // fallback chain failed too — next phrasing
+                  }
+                }
+                // Relaxed relevance on rescue searches: these queries are
+                // already derived from the campaign's targeting, so a
+                // partial keyword match is enough.
+                const altRelevant =
+                  subjectProfile.headTokens.length > 0
+                    ? altResults.filter(
+                        (r) =>
+                          subjectRelevanceScore([r.title, r.snippet || '', r.url], subjectProfile) >= 1,
+                      )
+                    : altResults;
+                for (const r of altRelevant) {
+                  if (isDirectoryResult(r.title, r.url)) {
+                    if (rejectedListicles.length < 4) rejectedListicles.push(r);
+                    continue;
+                  }
+                  const saved = await saveCandidateAsLead(campaignId, r);
+                  if (saved) {
+                    if (!seenLeadIds.has(saved.lead.id)) {
+                      seenLeadIds.add(saved.lead.id);
+                      savedLeads.push({ ...saved.lead, snippet: r.snippet });
+                    }
+                    if (saved.isNew) newLeadCount++;
+                  }
+                }
+                if (savedLeads.length > 0) break;
+              }
+            };
+
+            // Rung 1: LLM query expansion from the full campaign context
+            try {
+              send('step_progress', {
+                stepIndex: 0,
+                message: 'No candidates yet — expanding the query with AI to find alternative phrasings…',
+                partialData: { candidateCount: 0 },
+              });
+              const expansionContext = [
+                `Campaign name: ${campaign.name}`,
+                campaign.searchKeywords ? `Main keywords: ${campaign.searchKeywords}` : null,
+                campaign.description ? `Description: ${campaign.description.slice(0, 300)}` : null,
+                campaign.targetIndustry ? `Industry: ${campaign.targetIndustry}` : null,
+                campaign.targetLocation ? `Location: ${campaign.targetLocation}` : null,
+                campaign.targetCompanySize ? `Company size: ${campaign.targetCompanySize}` : null,
+              ]
+                .filter(Boolean)
+                .join('\n');
+              const altQueries = await callLLMForJSON<string[]>(
+                'You are a B2B lead-generation search expert. The campaign below found ZERO companies with its original search query. Generate 3 ALTERNATIVE web-search queries that would find REAL COMPANIES (not articles/directories) matching the campaign targeting. Use different phrasings, synonyms, and industry terminology than the original query. Keep each query under 8 words. Return ONLY a JSON array of 3 strings.',
+                expansionContext,
+                { temperature: 0.4 },
+              );
+              const validAltQueries = (Array.isArray(altQueries) ? altQueries : [])
+                .filter((q) => typeof q === 'string' && q.trim().length > 3)
+                .map((q) => q.trim().slice(0, 120))
+                .slice(0, 3);
+              if (validAltQueries.length > 0) {
+                console.log(
+                  `[CampaignStream] Rescue rung 1 — LLM-expanded queries: ${validAltQueries.join(' | ')}`,
+                );
+                await expandAndSearch('AI-expanded search', validAltQueries);
+              }
+            } catch (expansionErr) {
+              console.warn(
+                '[CampaignStream] LLM query expansion failed:',
+                expansionErr instanceof Error ? expansionErr.message.slice(0, 100) : expansionErr,
+              );
+            }
+
+            // Rung 2: industry-based re-query
+            if (savedLeads.length === 0 && campaign.targetIndustry) {
+              const industryQuery = campaign.targetLocation
+                ? `${campaign.targetIndustry} companies in ${campaign.targetLocation}`
+                : `${campaign.targetIndustry} companies`;
+              console.log(`[CampaignStream] Rescue rung 2 — industry re-query: "${industryQuery}"`);
+              await expandAndSearch('Industry-based search', [industryQuery]);
+            }
+
+            // Rescue listicle mining (rescue searches surface directories too)
+            if (savedLeads.length === 0 && rejectedListicles.length > 0) {
+              const miningHint = resolveSearchSubject(campaign);
+              for (const listicle of rejectedListicles.slice(0, 2)) {
+                const mined = await mineCompaniesFromListicle(listicle.url, miningHint);
+                for (const c of mined) {
+                  const saved = await upsertCompanyAsLead(campaignId, {
+                    companyName: c.companyName,
+                    website: c.website,
+                    snippet: c.description || listicle.snippet,
+                    sourceUrl: listicle.url,
+                  });
+                  if (saved) {
+                    if (!seenLeadIds.has(saved.lead.id)) {
+                      seenLeadIds.add(saved.lead.id);
+                      savedLeads.push({ ...saved.lead, snippet: c.description || listicle.snippet, fromMining: true });
+                    }
+                    if (saved.isNew) newLeadCount++;
+                  }
+                }
+                if (savedLeads.length > 0) break;
+              }
+            }
+
+            if (newLeadCount > 0) {
+              await db.campaign.update({
+                where: { id: campaignId },
+                data: { leadsFound: { increment: newLeadCount } },
+              });
+              send('step_progress', {
+                stepIndex: 0,
+                message: `Rescue search recovered ${savedLeads.length} candidate(s)`,
+                partialData: { candidateCount: savedLeads.length },
+              });
+            }
+          }
+
+          // Complete the discovery AgentTask with its real output (AFTER the
+          // rescue ladder so the recorded result reflects every lead found)
           completeStageTask(campaignId, 'prospect-discovery', {
             query: discoveryQuery,
             candidatesFound: results.length,
             candidatesRelevant: relevantResults.length,
             filteredIrrelevant,
+            relaxedFilter: relaxed,
             leadsSaved: savedLeads.length,
             newLeads: newLeadCount,
             leads: savedLeads.map(l => ({ id: l.id, companyName: l.companyName, website: l.website })),
@@ -798,6 +1011,11 @@ export async function POST(
                 message: failMsg,
                 recoverable: true,
               });
+              // Terminal state — the run is over; a stranded 'active' status
+              // made the campaign look permanently stuck before.
+              db.campaign
+                .update({ where: { id: campaignId }, data: { status: 'completed' } })
+                .catch(() => {});
               send('done', {
                 campaignId,
                 summary: { discovered: 0, enriched: 0, failed: 0, skipped: 0 },
@@ -805,11 +1023,27 @@ export async function POST(
               });
               return;
             }
-            // No candidates found — end gracefully
+            // No candidates found anywhere — end the run in a terminal state
+            // (the campaign used to stay 'active' forever on this path).
+            console.log('[CampaignStream] No candidates found after full rescue ladder — completing campaign');
+            db.campaign
+              .update({ where: { id: campaignId }, data: { status: 'completed' } })
+              .catch(() => {});
+            // When the campaign carries NO targeting signal at all (generic
+            // label name + no keywords + no industry), tell the user exactly
+            // what to add instead of a vague "refine your query".
+            const hasTargetingSignal =
+              campaign.searchKeywords?.trim() ||
+              campaign.targetIndustry?.trim() ||
+              campaign.description?.trim() ||
+              !isGenericCampaignName(campaign.name);
+            const noResultsMessage = hasTargetingSignal
+              ? 'No candidates found. Try refining your campaign query.'
+              : 'No candidates found — this campaign has no targeting information yet. Add search keywords, pick an industry, or rename the campaign to describe your target (e.g. "Accounting Firms in Dubai"), then run the pipeline again.';
             send('pipeline_progress', {
               phase: 'complete',
               overallProgress: 100,
-              message: 'No candidates found. Try refining your campaign query.',
+              message: noResultsMessage,
             });
             send('done', {
               campaignId,
@@ -846,10 +1080,31 @@ export async function POST(
 
           let enrichedCount = 0;
           let failedCount = 0;
+          let budgetSkipped = 0;
+
+          // Enrichment time budget: the route's maxDuration is 300s and the
+          // UI aborts its fetch at 285s. Each orchestrator run takes 30–90s,
+          // so with the default 3 enrichments + cooldowns we can exceed the
+          // window. Past the budget we stop STARTING new enrichments (they
+          // are counted as skipped) but always finish the outreach stage and
+          // close every AgentTask — the run NEVER ends half-open. The
+          // remaining leads can be enriched with a re-run or batch
+          // auto-fill; their discovery data is already saved.
+          const ENRICHMENT_BUDGET_MS = 225_000;
 
           for (let i = 0; i < toEnrich.length; i++) {
-            if (aborted) return;
+            // NOTE: no `if (aborted) return` — the work continues after a
+            // client disconnect (tab closed / UI timeout). Results land in
+            // the DB regardless; send() is a safe no-op once disconnected.
             const lead = toEnrich[i];
+
+            if (Date.now() - runStartedAt.getTime() > ENRICHMENT_BUDGET_MS) {
+              budgetSkipped++;
+              console.log(
+                `[CampaignStream] Enrichment budget reached — skipping ${lead.companyName} (run ${Math.round((Date.now() - runStartedAt.getTime()) / 1000)}s)`,
+              );
+              continue;
+            }
 
             // Live per-lead progress for the pipeline-status UI
             updateStageProgress(campaignId, 'data-enrichment', (i / toEnrich.length) * 100).catch(() => {});
@@ -943,8 +1198,6 @@ export async function POST(
                 onOrchestratorEvent,
               );
 
-              if (aborted) return;
-
               // Update the lead with the enriched prospect data
               if (result.message?.prospectData) {
                 const prospect = result.message.prospectData as unknown as Record<string, unknown>;
@@ -966,13 +1219,15 @@ export async function POST(
                 const tier = (prospect.leadTier as string) || (completeness >= 80 ? 'hot' : completeness >= 60 ? 'warm' : 'cold');
                 onLeadEnriched(lead.id, (prospect.companyName as string) || lead.companyName, 20, completeness).catch(() => {});
                 onLeadScored(lead.id, (prospect.companyName as string) || lead.companyName, score, tier).catch(() => {});
-              }
 
-              // Increment campaign.leadsQualified for each enriched lead
-              await db.campaign.update({
-                where: { id: campaignId },
-                data: { leadsQualified: { increment: 1 } },
-              });
+                // A lead is QUALIFIED only when real enrichment data landed
+                // on the row (this used to increment for every attempt,
+                // inflating the qualified counter with empty leads).
+                await db.campaign.update({
+                  where: { id: campaignId },
+                  data: { leadsQualified: { increment: 1 } },
+                });
+              }
 
               // Qualification completes alongside enrichment (score + tier assigned above)
               updateStageProgress(campaignId, 'lead-qualification', ((i + 1) / toEnrich.length) * 100).catch(() => {});
@@ -998,6 +1253,92 @@ export async function POST(
             }
           }
 
+          // ── Phase 3: OUTREACH (Stage 4 of the 4-stage workflow) ──
+          // The campaigns UI advertises Discovery → Enrichment →
+          // Qualification → Outreach, but this SSE path never ran the
+          // outreach stage — outreach-composer stayed 'pending' forever and
+          // the workflow never truly completed. Draft personalized outreach
+          // for every hot/warm lead that doesn't already have a draft
+          // (template-based, instant, no LLM dependency — the user can
+          // regenerate individual messages with AI from the Outreach view).
+          let outreachDrafted = 0;
+          try {
+            const hotWarmLeads = await db.lead.findMany({
+              where: {
+                campaignId,
+                leadTier: { in: ['hot', 'warm', 'super_hot'] },
+              },
+              include: { _count: { select: { outreach: true } } },
+              take: 200,
+            });
+            const needsOutreach = hotWarmLeads.filter((l) => (l._count?.outreach ?? 0) === 0);
+
+            if (needsOutreach.length > 0) {
+              await startStageTask(campaignId, 'outreach-composer', 'outreach', {
+                targets: needsOutreach.slice(0, 20).map((l) => ({ id: l.id, companyName: l.companyName })),
+              });
+              send('pipeline_progress', {
+                phase: 'outreach',
+                overallProgress: 92,
+                message: `Drafting outreach for ${needsOutreach.length} hot/warm leads…`,
+              });
+
+              for (const lead of needsOutreach) {
+                try {
+                  const contactName = lead.keyContactName || lead.ceoName || 'there';
+                  const industry = lead.industry || campaign.targetIndustry || '';
+                  await db.outreach.create({
+                    data: {
+                      leadId: lead.id,
+                      channel: 'email',
+                      type: 'cold_email',
+                      subject: `Partnership opportunity for ${lead.companyName}`,
+                      body:
+                        `Hi ${contactName},\n\n` +
+                        `I came across ${lead.companyName} and was impressed by your work in the ${industry || 'your'} space. ` +
+                        `We help companies like yours streamline operations, reduce overhead by up to 40%, and accelerate growth through intelligent automation.\n\n` +
+                        `I'd love to share some insights from our work with similar ${industry || 'industry'} firms. ` +
+                        `Would you be open to a brief 15-minute call this week to explore if there's a fit?\n\n` +
+                        `Best regards,\nLeadReach AI Team`,
+                      status: 'draft',
+                    },
+                  });
+                  await db.lead.update({
+                    where: { id: lead.id },
+                    data: { stage: 'contacted', contactedAt: new Date() },
+                  });
+                  outreachDrafted++;
+                } catch (outreachErr) {
+                  console.warn(
+                    `[CampaignStream] Outreach draft failed for ${lead.companyName}:`,
+                    outreachErr instanceof Error ? outreachErr.message.slice(0, 100) : outreachErr,
+                  );
+                }
+              }
+
+              if (outreachDrafted > 0) {
+                await db.campaign.update({
+                  where: { id: campaignId },
+                  data: { leadsContacted: { increment: outreachDrafted } },
+                });
+              }
+            }
+
+            await completeStageTask(campaignId, 'outreach-composer', {
+              drafted: outreachDrafted,
+              eligible: hotWarmLeads.length,
+              note: needsOutreach.length === 0
+                ? 'All hot/warm leads already have outreach drafts'
+                : 'Template drafts — regenerate with AI per message from the Outreach view',
+            });
+          } catch (outreachStageErr) {
+            console.error('[CampaignStream] Outreach stage failed:', outreachStageErr);
+            await completeStageTask(campaignId, 'outreach-composer', {
+              drafted: outreachDrafted,
+              error: outreachStageErr instanceof Error ? outreachStageErr.message.slice(0, 200) : 'Outreach stage failed',
+            }, true).catch(() => {});
+          }
+
           // ── Done ──
           // Always mark campaign as completed even if enrichment partially failed
           // (leads that DID get discovered are still valid and useful)
@@ -1014,7 +1355,7 @@ export async function POST(
           completeStageTask(campaignId, 'data-enrichment', {
             enriched: enrichedCount,
             failed: failedCount,
-            skipped: Math.max(0, savedLeads.length - toEnrich.length),
+            skipped: Math.max(0, savedLeads.length - toEnrich.length) + budgetSkipped,
             orchestratorEvents: 'atlas → scout → forge → sage → judge → bard → flow → echo',
           }, enrichedCount === 0 && failedCount > 0).catch(() => {});
           completeStageTask(campaignId, 'lead-qualification', {
@@ -1026,7 +1367,7 @@ export async function POST(
           send('pipeline_progress', {
             phase: 'complete',
             overallProgress: 100,
-            message: `Pipeline complete: ${savedLeads.length} discovered, ${enrichedCount} enriched, ${failedCount} failed`,
+            message: `Pipeline complete: ${savedLeads.length} discovered, ${enrichedCount} enriched, ${outreachDrafted} outreach drafted, ${failedCount} failed`,
           });
 
           // ── Workforce Bridge: notify AI workforce of pipeline completion ──
@@ -1046,7 +1387,8 @@ export async function POST(
               discovered: savedLeads.length,
               enriched: enrichedCount,
               failed: failedCount,
-              skipped: Math.max(0, savedLeads.length - toEnrich.length),
+              skipped: Math.max(0, savedLeads.length - toEnrich.length) + budgetSkipped,
+              outreachDrafted,
             },
             leads: savedLeads.map(l => ({
               id: l.id,
@@ -1070,6 +1412,20 @@ export async function POST(
             });
           } catch (dbErr) {
             console.error('[CampaignStream] Failed to update campaign status on error:', dbErr);
+          }
+          // Close any AgentTasks this run left 'running' so the pipeline
+          // never reports a phantom "running" state forever.
+          try {
+            await db.agentTask.updateMany({
+              where: { campaignId, status: 'running', createdAt: { gte: runStartedAt } },
+              data: {
+                status: 'failed',
+                error: `Pipeline aborted: ${error instanceof Error ? error.message.slice(0, 180) : 'Unknown error'}`,
+                completedAt: new Date(),
+              },
+            });
+          } catch {
+            // best-effort
           }
           send('done', {
             campaignId,

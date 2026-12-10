@@ -2,6 +2,7 @@ import { db } from '@/lib/db';
 import { spawn } from 'child_process';
 import { NextRequest, NextResponse } from 'next/server';
 import { buildDiscoveryQuery } from '@/lib/campaign-query';
+import { onCampaignCreated } from '@/lib/workforce/bridge';
 
 /**
  * Validates that an ID contains only safe characters (UUID format).
@@ -232,6 +233,19 @@ export async function POST(request: NextRequest) {
       // Spawn the worker process (completely detached)
       spawnPipelineWorker(campaign.id, query, industry, location);
     }
+
+    // ── Workforce Bridge: notify the AI workforce of the new campaign ──
+    // MARKET_STRATEGIST plans it, KRONOS routes it, PROMETHEUS monitors it
+    // (see @/lib/workforce/bridge). Fire-and-forget — must never block or
+    // fail the creation response. Without this, the Workforce section
+    // never reacted to campaign creation even though the bridge existed.
+    onCampaignCreated(
+      campaign.id,
+      campaign.name,
+      campaign.searchKeywords || buildDiscoveryQuery(campaign) || campaign.name,
+    ).catch((e) => {
+      console.warn('[Campaigns] Workforce bridge notification failed:', e instanceof Error ? e.message.slice(0, 100) : e);
+    });
 
     return NextResponse.json(
       {

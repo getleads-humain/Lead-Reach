@@ -400,6 +400,11 @@ async function getSDK(): Promise<any> {
 /**
  * Invoke a z-ai-web-dev-sdk remote function (e.g. 'web_search') with a single
  * retry that rebuilds the SDK instance (handles stale platform tokens).
+ *
+ * RATE-LIMIT AWARENESS: when the gateway answers 429 ("Too many requests,
+ * please try again later"), retrying IMMEDIATELY just digs the hole deeper.
+ * A short backoff before the retry lets the limiter window slide, which is
+ * what kept campaign discovery failing "randomly" before.
  */
 export async function invokeSDKFunction(
   functionName: string,
@@ -414,6 +419,11 @@ export async function invokeSDKFunction(
       lastError = err;
       const msg = err instanceof Error ? err.message : String(err);
       console.warn(`[invokeSDKFunction] ${functionName} attempt ${attempt + 1} failed: ${msg.slice(0, 120)}`);
+      // Back off before the retry when rate-limited (429) instead of
+      // hammering the gateway again in the same millisecond.
+      if (/\b429\b|too many requests|rate.?limit/i.test(msg)) {
+        await new Promise((r) => setTimeout(r, 4_000));
+      }
       // Reset so the next attempt rebuilds from scratch (fresh token/config)
       zaiInstance = null;
       zaiTokenUsed = '';

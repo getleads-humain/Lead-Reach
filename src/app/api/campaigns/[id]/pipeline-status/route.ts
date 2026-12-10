@@ -54,6 +54,18 @@ export async function GET(
     // Map pipeline stages to their agent tasks
     const pipelineStages = ['prospect-discovery', 'data-enrichment', 'lead-qualification', 'outreach-composer'];
 
+    // STALENESS GUARD: a 'running' task whose startedAt is older than
+    // STALE_TASK_MS belongs to a run that died (server restart, crashed
+    // worker, pre-fix aborted stream). Treating those ghosts as still
+    // running made pipelineStatus stay "running" forever, so the UI polled
+    // until its 5-minute cap and the campaign looked eternally busy.
+    // Stale running tasks are reported as 'stale' and never count as
+    // running; a fresh run creates new tasks and reports normally.
+    const STALE_TASK_MS = 20 * 60 * 1000;
+    const isStaleRunning = (task: { status: string; startedAt: Date | null }): boolean =>
+      task.status === 'running' &&
+      (!task.startedAt || Date.now() - task.startedAt.getTime() > STALE_TASK_MS);
+
     const stages: Record<string, {
       status: string;
       progress: number;
@@ -76,7 +88,7 @@ export async function GET(
         }
 
         stages[stageName] = {
-          status: latestTask.status,
+          status: isStaleRunning(latestTask) ? 'stale' : latestTask.status,
           progress: latestTask.progress,
           startedAt: latestTask.startedAt?.toISOString() || null,
           completedAt: latestTask.completedAt?.toISOString() || null,
@@ -114,8 +126,17 @@ export async function GET(
       // No task is actively running. If at least one stage completed and none
       // failed, the pipeline run has finished — remaining pending stages were
       // simply not part of this run (e.g. outreach-composer).
+      // If NOTHING completed and tasks went stale, the run died — report
+      // 'failed' rather than an eternal 'running'.
       const completedCount = stageStatuses.filter(s => s === 'completed').length;
-      pipelineStatus = completedCount > 0 ? 'completed' : 'running';
+      const staleCount = stageStatuses.filter(s => s === 'stale').length;
+      if (completedCount > 0) {
+        pipelineStatus = 'completed';
+      } else if (staleCount > 0) {
+        pipelineStatus = 'failed';
+      } else {
+        pipelineStatus = 'running';
+      }
     }
 
     // Calculate overall progress (average of all stages)

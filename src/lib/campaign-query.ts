@@ -68,6 +68,14 @@ const GENERIC_NAME_WORDS = new Set([
   'tasks', 'lead', 'leads', 'leadgen', 'gen', 'idea', 'new', 'my', 'the',
   'a', 'an', 'temp', 'temporary', 'copy', 'try', 'run', 'sandbox',
   'scratch', 'backup', 'untitled', 'campaign1',
+  // Common placeholder/label words seen in real campaign names — "Test
+  // Campaign Alpha" with industry "Accounting" used to search the literal
+  // name and find nothing, because "alpha" wasn't recognized as a label
+  // word and the industry fallback therefore never engaged.
+  'alpha', 'beta', 'gamma', 'delta', 'omega', 'version', 'final', 'one',
+  'two', 'three', 'first', 'second', 'third', 'foo', 'bar', 'baz', 'asdf',
+  'qwerty', 'xyz', 'abc', 'hello', 'world', 'thing', 'things', 'stuff',
+  'random', 'whatever', 'test1', 'test2', 'again', 'please', 'work',
 ]);
 
 /**

@@ -141,23 +141,72 @@ export async function directDuckDuckGoSiteSearch(
 // ENGINE_COOLDOWN_MS so subsequent searches skip them instantly instead of
 // burning a timeout every call.
 
-const ENGINE_COOLDOWN_MS = 10 * 60 * 1000; // 10 minutes
-const engineFailures = new Map<string, { at: number; reason: string }>();
+// ── Cooldown policy ────────────────────────────────────────────────
+// Tiered, because a one-size-fits-all 10-minute cooldown made a single
+// HTTP 429 ("Too many requests, please try again later") take the whole
+// search stack down for 10 minutes — every campaign started during that
+// window produced zero leads. Root cause of "campaigns don't generate
+// results all the time".
+//
+//   RATE-LIMIT cooldown (45s)  — the engine is alive, we simply asked too
+//                                fast. After the backoff the engine serves
+//                                again. A short inline retry also happens
+//                                inside zaiSdkSearch before giving up.
+//   INFRA cooldown (10 min)    — network unreachable / endpoint gone /
+//                                auth rejected: retrying soon is futile.
+const INFRA_COOLDOWN_MS = 10 * 60 * 1000;
+const RATE_LIMIT_COOLDOWN_MS = 45 * 1000;
+const engineFailures = new Map<string, { at: number; reason: string; kind: 'infra' | 'rate-limit' }>();
 
 function isEngineUnhealthy(engine: string): boolean {
   const f = engineFailures.get(engine);
   if (!f) return false;
-  if (Date.now() - f.at > ENGINE_COOLDOWN_MS) {
+  const cooldown = f.kind === 'rate-limit' ? RATE_LIMIT_COOLDOWN_MS : INFRA_COOLDOWN_MS;
+  if (Date.now() - f.at > cooldown) {
     engineFailures.delete(engine);
     return false;
   }
   return true;
 }
 
-function markEngineFailed(engine: string, reason: string): void {
-  engineFailures.set(engine, { at: Date.now(), reason: reason.slice(0, 200) });
-  console.warn(`[searchWeb] Engine "${engine}" marked unhealthy for 10min: ${reason.slice(0, 120)}`);
+function markEngineFailed(engine: string, reason: string, kind: 'infra' | 'rate-limit' = 'infra'): void {
+  engineFailures.set(engine, { at: Date.now(), reason: reason.slice(0, 200), kind });
+  const mins = kind === 'rate-limit' ? '45s' : '10min';
+  console.warn(`[searchWeb] Engine "${engine}" cooling down for ${mins}: ${reason.slice(0, 120)}`);
 }
+
+/** Does an error message describe a rate-limit response (retryable shortly)? */
+function isRateLimitError(msg: string): boolean {
+  return /\b429\b|too many requests|rate.?limit/i.test(msg);
+}
+
+// ── SDK gateway pacing ─────────────────────────────────────────────
+// The platform gateway rate-limits bursts. Campaign discovery fires a
+// primary search + up to 3 variation searches back-to-back, and multiple
+// campaigns can run concurrently — a burst of SDK calls trips 429. A small
+// global pacer (min interval between gateway calls) keeps us under the
+// limit instead of repeatedly entering the penalty box.
+const SDK_MIN_INTERVAL_MS = 2500;
+let lastSdkCallAt = 0;
+let sdkPacerChain: Promise<void> = Promise.resolve();
+
+/**
+ * Serialize + pace SDK gateway calls: each caller waits for the previous
+ * one and for the minimum inter-call interval. Never rejects — failures of
+ * previous callers do not affect later ones.
+ */
+function paceSdkCall<T>(fn: () => Promise<T>): Promise<T> {
+  const run = sdkPacerChain.then(async () => {
+    const wait = SDK_MIN_INTERVAL_MS - (Date.now() - lastSdkCallAt);
+    if (wait > 0) await new Promise((r) => setTimeout(r, wait));
+    lastSdkCallAt = Date.now();
+  });
+  // Keep the chain alive even if this caller errors
+  sdkPacerChain = run.then(() => undefined, () => undefined);
+  return run.then(fn);
+}
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 export interface WebSearchResponse {
   success: boolean;
@@ -171,21 +220,52 @@ async function zaiSdkSearch(
   query: string,
   numResults: number,
 ): Promise<WebSearchResponse> {
-  const raw = await invokeSDKFunction('web_search', { query, num: numResults });
-  if (!Array.isArray(raw)) {
-    return { success: false, data: [], engine: 'zai-sdk', error: 'SDK returned non-array result' };
+  // RATE-LIMIT PATIENCE LADDER: the gateway answers 429 with "Too many
+  // requests, please try again later". Backing off 5s → 15s → 30s and
+  // retrying converts nearly every transient 429 into an eventual success
+  // — far better for a campaign pipeline than failing the search (and the
+  // whole discovery phase) the moment the limit trips. Non-429 errors
+  // throw immediately (handled by searchWeb's cooldown logic).
+  const RATE_LIMIT_WAITS_MS = [5_000, 15_000, 30_000];
+  let lastMsg = '';
+  for (
+    let attempt = 0;
+    attempt <= RATE_LIMIT_WAITS_MS.length;
+    attempt++
+  ) {
+    try {
+      const raw = await paceSdkCall(() => invokeSDKFunction('web_search', { query, num: numResults }));
+      if (!Array.isArray(raw)) {
+        return { success: false, data: [], engine: 'zai-sdk', error: 'SDK returned non-array result' };
+      }
+      const results: SearchResult[] = [];
+      const seen = new Set<string>();
+      for (const item of raw as Array<{ url?: string; name?: string; title?: string; snippet?: string }>) {
+        const url = item.url || '';
+        const title = item.name || item.title || '';
+        if (!url || !title || seen.has(url)) continue;
+        seen.add(url);
+        results.push({ title, url, snippet: item.snippet || '' });
+        if (results.length >= numResults) break;
+      }
+      return { success: results.length > 0, data: results, engine: 'zai-sdk' };
+    } catch (err) {
+      lastMsg = err instanceof Error ? err.message : String(err);
+      if (
+        isRateLimitError(lastMsg) &&
+        attempt < RATE_LIMIT_WAITS_MS.length
+      ) {
+        const waitMs = RATE_LIMIT_WAITS_MS[attempt];
+        console.warn(
+          `[searchWeb] zai-sdk rate-limited (attempt ${attempt + 1}) — backing off ${Math.round(waitMs / 1000)}s and retrying`,
+        );
+        await sleep(waitMs);
+        continue;
+      }
+      throw err;
+    }
   }
-  const results: SearchResult[] = [];
-  const seen = new Set<string>();
-  for (const item of raw as Array<{ url?: string; name?: string; title?: string; snippet?: string }>) {
-    const url = item.url || '';
-    const title = item.name || item.title || '';
-    if (!url || !title || seen.has(url)) continue;
-    seen.add(url);
-    results.push({ title, url, snippet: item.snippet || '' });
-    if (results.length >= numResults) break;
-  }
-  return { success: results.length > 0, data: results, engine: 'zai-sdk' };
+  return { success: false, data: [], engine: 'zai-sdk', error: lastMsg };
 }
 
 /**
@@ -213,13 +293,16 @@ export async function searchWeb(
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       errors.push(`zai-sdk: ${msg}`);
-      // Only cooldown on INFRASTRUCTURE failures (404 endpoint gone, 401/403
-      // auth, network/timeout). A 422 "No search results available" means the
-      // QUERY yielded nothing (e.g. a malformed over-long query) — the engine
-      // is still healthy and must stay available for the next query.
+      // Cooldown classification:
+      //   429 / rate-limit  → SHORT cooldown (45s) — the engine is alive,
+      //                       we just asked too fast. (zaiSdkSearch already
+      //                       walked the 5s/15s/30s patience ladder.)
+      //   422 "No search results available" → QUERY-level, no cooldown at
+      //                       all — the engine is healthy for other queries.
+      //   anything else     → INFRA cooldown (10 min).
       const isQueryLevelError = /422|No search results available/i.test(msg);
       if (!isQueryLevelError) {
-        markEngineFailed('zai-sdk', msg);
+        markEngineFailed('zai-sdk', msg, isRateLimitError(msg) ? 'rate-limit' : 'infra');
       }
     }
   } else {
@@ -236,10 +319,40 @@ export async function searchWeb(
       errors.push(`duckduckgo: ${ddg.error}`);
       // Network-level failures (timeouts, DNS, TLS) → cooldown. HTTP-level
       // errors (e.g. 403 rate limit) are transient → still cooldown, shorter.
-      markEngineFailed('duckduckgo', ddg.error);
+      markEngineFailed('duckduckgo', ddg.error, isRateLimitError(ddg.error) ? 'rate-limit' : 'infra');
     }
   } else {
     errors.push('duckduckgo: skipped (recently failed)');
+  }
+
+  // ── LAST-CHANCE RATE-LIMIT WAIT-OUT ──
+  // Both engines exhausted, but if the primary failure is RATE-LIMITING
+  // (not infrastructure death), the engine recovers after the limiter
+  // window slides. Waiting out the cooldown (capped) and retrying once
+  // turns "campaign produced zero leads because of a 429" into "campaign
+  // was a bit slower and still delivered". This is what keeps discovery
+  // working when several campaigns run back-to-back.
+  const zaiFailure = engineFailures.get('zai-sdk');
+  if (zaiFailure && zaiFailure.kind === 'rate-limit') {
+    const elapsed = Date.now() - zaiFailure.at;
+    const remaining = RATE_LIMIT_COOLDOWN_MS - elapsed;
+    const waitMs = Math.min(Math.max(remaining, 1_000) + 1_000, 30_000);
+    console.warn(
+      `[searchWeb] All engines exhausted with zai-sdk rate-limited — waiting ${Math.round(waitMs / 1000)}s for the limiter window, then one final attempt`,
+    );
+    await sleep(waitMs);
+    engineFailures.delete('zai-sdk'); // give the engine a fresh chance
+    try {
+      const sdk = await zaiSdkSearch(query, numResults);
+      if (sdk.success && sdk.data.length > 0) {
+        return sdk;
+      }
+      if (sdk.error) errors.push(`zai-sdk-final: ${sdk.error}`);
+    } catch (finalErr) {
+      const msg = finalErr instanceof Error ? finalErr.message : String(finalErr);
+      errors.push(`zai-sdk-final: ${msg}`);
+      markEngineFailed('zai-sdk', msg, isRateLimitError(msg) ? 'rate-limit' : 'infra');
+    }
   }
 
   return {

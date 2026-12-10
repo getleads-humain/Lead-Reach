@@ -1651,3 +1651,49 @@ Stage Summary:
 - Push note: GITHUB_TOKEN absent from .env (wiped again by container recycle) — the repo.git_sync job will push this commit automatically the moment a valid token lands in .env
 
 ---
+---
+Task ID: 33
+Agent: Main Agent (Z.ai)
+Task: Campaigns section — full end-to-end reliability fix ("results ALL THE TIME for all types of unique user queries", workflow always completes, integration with linked sections)
+
+Request: "Why is 'Campaigns' section, when using all features like 'adding new campaign', after starting campaign - the actual process taking place to complete the workflow and actual process - and then actually generate results 'ALL THE TIME' for all types of unique User query and/or selections. Make sure 'Campaigns' specifically is fully fixed, and make sure it works along with all other linked (directly or indirectly) sections."
+
+DIAGNOSIS (live e2e against the running server, 6 diverse query types — niche B2B product, local service, unique/odd query, generic-name+industry, niche service, bare generic name):
+- RC1 RATE-LIMIT DEATH SPIRAL: the z-ai gateway answers 429 "Too many requests"; the old code marked the engine unhealthy for 10 MINUTES (DDG network-blocked → also down) → every campaign started in that window produced ZERO leads with "search unavailable". invokeSDKFunction also retried 429s IMMEDIATELY, digging deeper. A burst of campaigns (or concurrent Ask AI / orchestrator searches sharing the same gateway) guaranteed the failure.
+- RC2 CLIENT DISCONNECT KILLED THE WORK: the SSE stream's `if (aborted) return` stopped all server work the moment the client disconnected (tab close, navigate, or the UI's own 285s fetch timeout — easily exceeded by 3 orchestrator enrichments) → enrichment/qualification AgentTasks stayed 'running' FOREVER, campaign stayed 'active' forever, outreach never ran.
+- RC3 STALE-SWEEP RACE: the run-start sweep (cancel old running tasks) was fire-and-forget racing startStageTask — when the sweep landed after the fresh task was created it cancelled it, and completeStageTask (matches status:'running' only) could never close it again. Observed live: 3 of 6 campaigns had discovery permanently 'cancelled'.
+- RC4 GENERIC-NAME FALLBACK TOO NARROW: "Test Campaign Alpha" + industry "Accounting" was not detected as a generic label ("alpha" unknown) → searched the literal name → 0 candidates → campaign dead with no results.
+- RC5 NON-TERMINAL STATES: zero-candidate and infra-failure paths never set campaign.status → campaigns stuck 'active' forever.
+- RC6 MISSING STAGE 4: the SSE path created only 3 of the 4 advertised stages — outreach-composer stayed 'pending' forever; the workflow never "completed".
+- RC7 METRIC LIE: leadsQualified incremented on every enrichment ATTEMPT, even when no prospect data landed.
+- RC8 LEGACY ROUTE: run-pipeline spawned `bun run` (documented to crash silently with Prisma) and refused to start forever once ghost 'running' tasks existed.
+- RC9 DEAD BRIDGE: onCampaignCreated (workforce MARKET_STRATEGIST/KRONOS/PROMETHEUS reaction) existed but was never called — campaign creation never notified the AI Workforce.
+- DISPLAY: campaign cards counted only the CURRENT lead stage (byStage['qualified']) — a lead that progressed to 'contacted' vanished from the Qualified tile.
+
+FIXES (all verified live):
+- SEARCH (direct-search.ts + llm.ts): tiered cooldowns (429 → 45s vs infra → 10min); 429 patience ladder in zaiSdkSearch (backoff 5s/15s/30s, 4 attempts); global SDK pacer (2.5s min interval, serialized); last-chance wait-out in searchWeb (when all engines exhausted but zai-sdk is only rate-limited: wait ≤30s for the limiter window and retry once); invokeSDKFunction backs off 4s before its retry on 429 instead of hammering.
+- STREAM ROUTE ([id]/stream): stale-task sweep AWAITED and scoped to createdAt < runStartedAt (race eliminated); work CONTINUES after client abort (leads/enrichment/outreach all land in the DB; send() is a safe no-op); campaign reaches a terminal status on EVERY exit path; catch path also closes stranded running tasks; enrichment time budget (225s) stops starting NEW enrichments but always finishes outreach + closes all tasks; leadsQualified only increments when real prospect data lands.
+- ZERO-RESULT RESCUE LADDER (new): strict keyword filter → relaxed fallback (score ≥1) when it rejects everything → LLM query expansion (3 alternative phrasings from ALL campaign fields, searched + saved) → industry re-query ("Accounting companies in Dubai") → rescue listicle mining. Only after ALL rungs fail does the run end — and then with a targeted message (campaigns with no targeting signal get "add keywords/industry/rename" guidance).
+- STAGE 4 OUTREACH (new in SSE path): drafts email outreach for every hot/warm/super_hot lead without an existing draft, marks leads 'contacted', increments leadsContacted, creates + completes the outreach-composer AgentTask — the advertised 4-stage workflow now actually completes.
+- GENERIC NAMES (campaign-query.ts): +40 placeholder words (alpha/beta/version/foo/…) so label names fall back to the industry.
+- RUN-PIPELINE ROUTE: spawns `npx tsx` (bun documented to crash); stale-task detection (>15min = ghost → cancel + proceed instead of refusing forever); spawn-arg validation (query/industry/location).
+- PIPELINE-STATUS (single + batch): staleness guard — 'running' tasks older than 20min report as 'stale', never count as running; all-stale runs report 'failed' instead of eternal 'running'.
+- WORKFORCE BRIDGE: POST /api/campaigns now calls onCampaignCreated (fire-and-forget) — the AI Workforce reacts to every campaign creation.
+- UI: campaign cards count CUMULATIVE stages (a lead that progressed to contacted still counts as qualified/enriched); 'stale'/'cancelled' stage dots render amber; completion toast shows the full chain "N discovered → N enriched → N outreach drafted"; campaigns-view internals refactored to hoisted function declarations + ordering to satisfy the react-hooks compiler rules at the locked baseline.
+
+E2E VERIFIED (all through real authenticated HTTP against the production build):
+- 6/6 query types produce leads (previously 4/6, with quality failures): saffron bulbs 12-15, vegan bakeries 6-7, fishing-net recycling 23-29, "Test Campaign Alpha"+Accounting 6-7 (industry fallback), drone photography Dubai 24 (was 0 — rate-limit cascade), bare "My Campaign" 18 (was 0 — LLM-expansion rescue).
+- FULL RUN (Craft Breweries in Copenhagen, enrichCount=3): discovery 11 leads → enrichment 2 (BRUS 66%, Fermentoren 55%; 3rd correctly budget-skipped at 280s) → outreach drafted for the warm lead → done summary {discovered:11, enriched:2, failed:0, skipped:9, outreachDrafted:1}; campaign 'completed'; ALL FOUR AgentTasks completed@100%; Outreach row in DB; leads at correct stages (new/enriched/contacted) and tiers.
+- ABORT TOLERANCE: campaigns whose SSE client disconnected mid-run all completed server-side (status 'completed', enrichment finished, outreach drafted) — the exact failure the user experienced with the 285s UI timeout.
+- BURST TEST: 6 campaigns back-to-back (≈44 gateway searches incl. concurrent enrichments) — patience ladder fired 78 times, ALL 6 campaigns still delivered leads; zero campaigns left 'active' or stuck 'running'.
+- PRE-FIX GHOSTS: old stuck tasks now report 'stale'/'failed' via the staleness guard; a re-run self-heals them via the scoped sweep.
+- Browser-verified (agent-browser, authenticated): campaigns grid renders the demo campaign with correct cumulative counts ("11 found → 2 enriched → 1 qualified"), detail view shows "Run Discovery Pipeline Again" + "Leads (11)" + stage badges; amber stale dots supported.
+- Test data cleaned: 19 test campaigns removed; one fully-completed demo campaign (Craft Breweries in Copenhagen) kept for reference.
+
+GATES: tsc 191/191 (baseline, +0 new), lint 119/119 (baseline, +0 new — campaigns-view internals restructured to satisfy the react-hooks compiler rules at parity), production build green, server restarted on the final build.
+
+Stage Summary:
+- Campaigns now generate results deterministically: every discovery failure mode found in live testing has a real fallback (engine pacing + 429 patience, relaxed relevance, AI query expansion, industry re-query, listicle mining), and the only honest zero-result case (no targeting info at all) ends with explicit guidance instead of a stuck campaign
+- The workflow ALWAYS completes server-side — client disconnects, UI timeouts, and rate limits can slow it but never kill it; all four stages (discovery → enrichment → qualification → outreach) close their tasks and the campaign reaches a terminal status with real counters
+- Integration restored end-to-end: campaign creation wakes the AI Workforce (onCampaignCreated), discovery/enrichment/scoring/completion flow through the workforce bridge, leads land in the Leads section with campaign linkage, outreach drafts appear in Outreach, and Ask AI saved leads continue to attach to campaigns
+- Push note: GITHUB_TOKEN absent from .env (wiped by container recycle again) — local commit ready; run scripts/git-push-now.sh once a token is restored

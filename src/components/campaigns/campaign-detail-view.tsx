@@ -472,7 +472,7 @@ export function CampaignDetailView() {
                 break;
 
               case 'done': {
-                const summary = data.summary as { discovered: number; enriched: number; failed: number; skipped: number };
+                const summary = data.summary as { discovered: number; enriched: number; failed: number; skipped: number; outreachDrafted?: number };
                 setPipelineSummary(summary);
                 setPipelineRunning(false);
                 // Reload leads to get the final state from DB
@@ -488,7 +488,7 @@ export function CampaignDetailView() {
                   });
                 } else {
                   toast.success('Pipeline complete', {
-                    description: `${summary.discovered} discovered → ${summary.enriched} enriched → ${summary.failed} failed.`,
+                    description: `${summary.discovered} discovered → ${summary.enriched} enriched → ${summary.outreachDrafted ?? 0} outreach drafted${summary.failed ? ` → ${summary.failed} failed` : ''}.`,
                   });
                 }
                 break;
