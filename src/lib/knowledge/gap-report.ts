@@ -185,6 +185,55 @@ const EXPECTED_SALES_OPS = [
 ];
 
 // ============================================================
+// Baseline Catalog — exported for the Knowledge Steward
+// (MNEMOSYNE uses this to detect uncovered dimensions and
+//  author the missing docs on its daily auto-pilot cycle)
+// ============================================================
+
+export interface KBBaselineCategory {
+  /** KnowledgeIndex category of the docs in this baseline */
+  category: string;
+  /** knowledge/ subdirectory the docs live in */
+  dir: string;
+  /** Expected slugs (file basenames, no .md) */
+  expected: readonly string[];
+}
+
+/**
+ * Steward-authorable baseline categories — the business-critical
+ * coverage dimensions. Bounded deliberately to the three highest-value
+ * categories so a single steward run can never author an unbounded
+ * number of documents.
+ */
+export const KB_BASELINE_CATALOG: readonly KBBaselineCategory[] = [
+  { category: 'industry', dir: 'industries', expected: EXPECTED_INDUSTRIES },
+  { category: 'region', dir: 'regions', expected: EXPECTED_REGIONS },
+  { category: 'playbook', dir: 'playbooks', expected: EXPECTED_PLAYBOOKS },
+];
+
+/** All EXPECTED_* baselines keyed by category (full catalog, for audits). */
+export const KB_FULL_BASELINES: Record<string, readonly string[]> = {
+  industries: EXPECTED_INDUSTRIES,
+  regions: EXPECTED_REGIONS,
+  playbooks: EXPECTED_PLAYBOOKS,
+  domains: EXPECTED_DOMAINS,
+  agents: EXPECTED_AGENTS,
+  methodologies: EXPECTED_METHODOLOGIES,
+  integrations: EXPECTED_INTEGRATIONS,
+  caseStudies: EXPECTED_CASE_STUDIES,
+  product: EXPECTED_PRODUCT,
+  compliance: EXPECTED_COMPLIANCE,
+  templates: EXPECTED_TEMPLATES,
+  datasets: EXPECTED_DATASETS,
+  kpis: EXPECTED_KPIS,
+  competitiveIntel: EXPECTED_COMPETITIVE_INTEL,
+  technologies: EXPECTED_TECHNOLOGIES,
+  buyerIntel: EXPECTED_BUYER_INTEL,
+  verticalPlaybooks: EXPECTED_VERTICAL_PLAYBOOKS,
+  salesOps: EXPECTED_SALES_OPS,
+};
+
+// ============================================================
 // Gap Report Generator
 // ============================================================
 

@@ -372,7 +372,24 @@ export async function ensureWorkforceBootstrapped(): Promise<{
       where: { isManaged: true, status: 'active' },
       data: { lastActiveAt: new Date() },
     });
-    return { seeded: false, agents: existing };
+    // Roster self-heal: a container rollback or a version upgrade can leave
+    // newly shipped agents (e.g. the knowledge steward) missing from an
+    // otherwise-populated fleet. Upsert any managed definition that has no
+    // row yet — user-created custom agents are never touched.
+    try {
+      const { ALL_WORKFORCE_AGENTS } = await import('./definitions');
+      const present = new Set(
+        (await db.workforceAgent.findMany({ select: { slug: true } })).map((a) => a.slug),
+      );
+      const missing = ALL_WORKFORCE_AGENTS.filter((d) => !present.has(d.slug));
+      for (const def of missing) {
+        await createWorkforceAgentFromDefinition(def).catch(() => {});
+      }
+      if (missing.length > 0) {
+        console.log(`[workforce] Boot self-heal: seeded ${missing.length} missing roster agent(s): ${missing.map((m) => m.slug).join(', ')}`);
+      }
+    } catch { /* roster self-heal is best-effort */ }
+    return { seeded: false, agents: await db.workforceAgent.count() };
   }
 
   await seedWorkforceAgents();
