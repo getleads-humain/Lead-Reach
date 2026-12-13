@@ -1369,3 +1369,19 @@ await db.campaign.update({
 | LLM calls per lead | 1 (synthesis) + 0-1 (retries) |
 | Database writes per lead | 1 (lead update) |
 | Progress update granularity | Per-lead (5% increments for 20 leads) |
+
+---
+
+## OpenMausBot Portable Skills
+
+> Portable skills from the vendored OpenMausBot snapshot (upstream https://github.com/milind-soni/OpenMausBot, Apache-2.0, vendored at `vendor/openmausbot/`). Full instructions for each skill are stored in the `AgentSkill` registry (handler `openmaus-skill-instructions`) and in the embedded catalog `src/lib/openmaus/vendored-skills.ts`. See `docs/openmausbot-integration.md`.
+
+| Skill | What it does |
+|---|---|
+| `openmaus-connected-app-pages` | Build a page shown with show_html that reads from, or acts on, the person's connected apps (Gmail, Calendar, Notion, GitHub and others) or their own MCP tools, through tools the page declares. Use when the person asks for a mini app, a tool or a page over their own mail, calendar, tasks or other connected data. |
+| `openmaus-data-dashboards` | Build a fast, good-looking page: a data dashboard, or any page made with show_html (a landing page, a pricing page, a tool), in this chat or at a public link with publish_page. Use when the person asks for a dashboard, charts or KPIs on a page, a page or mock-up to look at, or a data page to share or keep up to date. |
+| `openmaus-openmausbot-docs` | Answer how OpenMausBot itself works and how to change it: settings, the data folder, approval levels, routines, engines, skills, teams, memory and self-hosting. Use when the question is about the app, not about the person's own project. |
+| `openmaus-phone-connection` | Why the MausBot phone app can't reach the person's computer, and what fixes it. Use when their phone stops connecting, works only on the same Wi-Fi, or shows No route to your computer. |
+| `openmaus-phone-harness` | Control, inspect, test, or automate a physical Android phone connected to OpenMausBot over USB or a configured paired wireless debugging connection. Use for explicit Android, USB phone, ADB, mobile-app, tapping, typing, swiping, scrolling, screenshot, or phone-screen requests. |
+
+**How to load one:** these skills travel as SKILL.md text — read the skill's `prompt` field from the AgentSkill registry (or `vendor/openmausbot/skills/<skill>/SKILL.md`) and follow it as the task playbook. Import more with `POST /api/openmaus/skills/import { markdown }`; install a whole team from one file with `POST /api/openmaus/teams/import`.

@@ -2429,3 +2429,23 @@ for (const lead of leads) {
 | Channel activity logging | 100% of Agent-Reach calls |
 | Database write success rate | ≥ 99% |
 | Draft message quality score | ≥ 70 average across batch |
+
+---
+
+## OpenMausBot Portable Skills
+
+> Portable skills from the vendored OpenMausBot snapshot (upstream https://github.com/milind-soni/OpenMausBot, Apache-2.0, vendored at `vendor/openmausbot/`). Full instructions for each skill are stored in the `AgentSkill` registry (handler `openmaus-skill-instructions`) and in the embedded catalog `src/lib/openmaus/vendored-skills.ts`. See `docs/openmausbot-integration.md`.
+
+| Skill | What it does |
+|---|---|
+| `openmaus-animated-avatar` | Generate a looping mascot-style GIF for a bot's avatar when the person asks for one. |
+| `openmaus-data-dashboards` | Build a fast, good-looking page: a data dashboard, or any page made with show_html (a landing page, a pricing page, a tool), in this chat or at a public link with publish_page. Use when the person asks for a dashboard, charts or KPIs on a page, a page or mock-up to look at, or a data page to share or keep up to date. |
+| `openmaus-openmausbot-docs` | Answer how OpenMausBot itself works and how to change it: settings, the data folder, approval levels, routines, engines, skills, teams, memory and self-hosting. Use when the question is about the app, not about the person's own project. |
+| `openmaus-phone-connection` | Why the MausBot phone app can't reach the person's computer, and what fixes it. Use when their phone stops connecting, works only on the same Wi-Fi, or shows No route to your computer. |
+| `openmaus-publish-to-netlify` | Put a site or web app online at a public link, on the hosting the Cloud plan includes or on the person's own Netlify account, and update the same link later. Use when the person asks to deploy, host or publish a site or app for people outside, or when it needs functions, a database or a backend; a simple page or report uses publish_page instead. |
+| `openmaus-script-burgers` | Write a script Skill Burger: a repeatable job as a short program that loops, branches and asks you only where judgement is needed, saved as a skill the person approves and run with run_workflow. Use when the person wants a job done the same way again for each of many items, or with steps a saved run can't express. |
+| `openmaus-social-posts` | Show how a social post will look on each platform, with show_html: Instagram (with carousels), LinkedIn (with document carousels), X, Threads, Facebook, TikTok, Reels and Shorts. Use whenever you write a social post, whether or not Postiz is connected. |
+| `openmaus-video-studio` | Make one image, one clip or a full edited video (an ad, a UGC-style promo, an explainer, a product demo) with generate_image, generate_video and generate_speech, then cut, voice, caption and check it with ffmpeg. The person approves a storyboard and its price before any clip is made. Use when the person asks for a video, a clip or a video ad, or to edit or stitch their footage. |
+| `openmaus-wrap-api` | Turn an HTTP API into tools you can call: a small MCP server in your shared bot folder that you connect with mcp_server, prove with a real call, and back with a short skill. Use when the person asks you to wrap an API, make tools or an MCP server for a service, or use a service's API that no connected app or MCP server already covers. |
+
+**How to load one:** these skills travel as SKILL.md text — read the skill's `prompt` field from the AgentSkill registry (or `vendor/openmausbot/skills/<skill>/SKILL.md`) and follow it as the task playbook. Import more with `POST /api/openmaus/skills/import { markdown }`; install a whole team from one file with `POST /api/openmaus/teams/import`.

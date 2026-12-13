@@ -1,5 +1,6 @@
 import { NextRequest } from 'next/server';
 import { callLLM, callLLMForJSON, MODEL_PRIMARY } from '@/lib/llm';
+import { rankSkills } from '@/lib/openmaus/skill-fit';
 
 // Lazy-load agent-reach-bridge to avoid heavy module side-effects (proxy-rotator etc.)
 // crashing the server on route import. These are only needed for non-quick actions.
@@ -158,14 +159,57 @@ function streamContent(send: (event: string, data: SSEEvent) => void, text: stri
 }
 
 // ============================================================
-// Intent Classification (with keyword fallback)
+// Intent Classification
+// Layer 1 (NEW): OpenMausBot decision model — deterministic word-share
+//   ranking (no model call, ~1ms, stable between turns). Adapted from
+//   vendor/openmausbot/docs/decision-model.md via src/lib/openmaus.
+// Layer 2: LLM classification (only when the decision model is ambiguous).
+// Layer 3: keyword fallback (always works).
 // ============================================================
+
+/** The action surface the decision model ranks a message against. */
+const ACTION_SURFACE: Array<{ action: ActionType; description: string }> = [
+  { action: 'discover_leads', description: 'find search discover leads prospects companies people contacts target lists location' },
+  { action: 'enrich_data', description: 'enrich enhance lead record contact data missing fields verify validate firmographics emails phones' },
+  { action: 'compose_outreach', description: 'compose write outreach email cold message linkedin sequence follow-up draft personalize' },
+  { action: 'build_icp', description: 'define refine ideal customer profile ICP target persona buyer segmentation' },
+  { action: 'analyze_pipeline', description: 'analyze pipeline analytics conversion performance metrics funnel revenue deals forecast' },
+  { action: 'research_market', description: 'research market industry competitive intelligence trends landscape analysis competitors' },
+  { action: 'general_chat', description: 'question greeting explanation definition how what why general conversation unclear' },
+];
+
+/** Layer 1 — the OpenMausBot decision model port: ranks the message's shared
+ * words against every action. The same words always pick the same action, so
+ * behavior is stable between turns; when the best action clears the margin
+ * over the runner-up, no LLM call is spent. */
+function classifyByDecisionModel(userMessage: string): { action: ActionType; confidence: number; reasoning: string } | null {
+  const ranked = rankSkills(
+    ACTION_SURFACE.map((entry) => ({ name: entry.action, description: entry.description })),
+    userMessage,
+  );
+  if (!ranked.length) return null;
+  const best = ranked[0]!;
+  const runnerUp = ranked[1];
+  const MARGIN = 0.35, CONFIDENCE = 0.6;
+  if (best.fitScore >= CONFIDENCE && (!runnerUp || best.fitScore - runnerUp.fitScore >= MARGIN)) {
+    return {
+      action: best.name as ActionType,
+      confidence: Math.min(0.95, 0.5 + best.fitScore / 10),
+      reasoning: `[openmaus decision-model] word-share ranking: ${best.name} scored ${best.fitScore.toFixed(2)} (runner-up ${runnerUp ? runnerUp.name : 'none'} at ${runnerUp ? runnerUp.fitScore.toFixed(2) : '0'})`,
+    };
+  }
+  return null;
+}
 
 async function classifyIntent(
   userMessage: string,
   conversationHistory: Array<{ role: string; content: string }>
 ): Promise<{ action: ActionType; confidence: number; reasoning: string }> {
-  // Try LLM-based classification first (with timeout protection)
+  // Layer 1: OpenMausBot decision model (deterministic, no model call)
+  const decided = classifyByDecisionModel(userMessage);
+  if (decided) return decided;
+
+  // Layer 2: Try LLM-based classification (with timeout protection)
   try {
     const historyContext = conversationHistory
       .slice(-6)

@@ -2196,3 +2196,19 @@ async function executeReportGenerator(ctx: AgentExecutionContext): Promise<Agent
 | Task progress update frequency | Every 10-20% progress |
 | Error rate | < 1% |
 | LLM call success rate | ≥ 95% |
+
+---
+
+## OpenMausBot Portable Skills
+
+> Portable skills from the vendored OpenMausBot snapshot (upstream https://github.com/milind-soni/OpenMausBot, Apache-2.0, vendored at `vendor/openmausbot/`). Full instructions for each skill are stored in the `AgentSkill` registry (handler `openmaus-skill-instructions`) and in the embedded catalog `src/lib/openmaus/vendored-skills.ts`. See `docs/openmausbot-integration.md`.
+
+| Skill | What it does |
+|---|---|
+| `openmaus-animated-avatar` | Generate a looping mascot-style GIF for a bot's avatar when the person asks for one. |
+| `openmaus-connected-app-pages` | Build a page shown with show_html that reads from, or acts on, the person's connected apps (Gmail, Calendar, Notion, GitHub and others) or their own MCP tools, through tools the page declares. Use when the person asks for a mini app, a tool or a page over their own mail, calendar, tasks or other connected data. |
+| `openmaus-data-dashboards` | Build a fast, good-looking page: a data dashboard, or any page made with show_html (a landing page, a pricing page, a tool), in this chat or at a public link with publish_page. Use when the person asks for a dashboard, charts or KPIs on a page, a page or mock-up to look at, or a data page to share or keep up to date. |
+| `openmaus-publish-to-netlify` | Put a site or web app online at a public link, on the hosting the Cloud plan includes or on the person's own Netlify account, and update the same link later. Use when the person asks to deploy, host or publish a site or app for people outside, or when it needs functions, a database or a backend; a simple page or report uses publish_page instead. |
+| `openmaus-video-studio` | Make one image, one clip or a full edited video (an ad, a UGC-style promo, an explainer, a product demo) with generate_image, generate_video and generate_speech, then cut, voice, caption and check it with ffmpeg. The person approves a storyboard and its price before any clip is made. Use when the person asks for a video, a clip or a video ad, or to edit or stitch their footage. |
+
+**How to load one:** these skills travel as SKILL.md text — read the skill's `prompt` field from the AgentSkill registry (or `vendor/openmausbot/skills/<skill>/SKILL.md`) and follow it as the task playbook. Import more with `POST /api/openmaus/skills/import { markdown }`; install a whole team from one file with `POST /api/openmaus/teams/import`.

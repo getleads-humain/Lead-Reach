@@ -1146,3 +1146,18 @@ import type { AgentName } from './types';                     // Type definition
 | LLM plan generation | < 10 seconds |
 | Database task creation | < 5 seconds (for 5 tasks) |
 | End-to-end campaign launch | < 20 seconds from brief to first sub-task dispatched |
+
+---
+
+## OpenMausBot Portable Skills
+
+> Portable skills from the vendored OpenMausBot snapshot (upstream https://github.com/milind-soni/OpenMausBot, Apache-2.0, vendored at `vendor/openmausbot/`). Full instructions for each skill are stored in the `AgentSkill` registry (handler `openmaus-skill-instructions`) and in the embedded catalog `src/lib/openmaus/vendored-skills.ts`. See `docs/openmausbot-integration.md`.
+
+| Skill | What it does |
+|---|---|
+| `openmaus-openmausbot-docs` | Answer how OpenMausBot itself works and how to change it: settings, the data folder, approval levels, routines, engines, skills, teams, memory and self-hosting. Use when the question is about the app, not about the person's own project. |
+| `openmaus-phone-connection` | Why the MausBot phone app can't reach the person's computer, and what fixes it. Use when their phone stops connecting, works only on the same Wi-Fi, or shows No route to your computer. |
+| `openmaus-script-burgers` | Write a script Skill Burger: a repeatable job as a short program that loops, branches and asks you only where judgement is needed, saved as a skill the person approves and run with run_workflow. Use when the person wants a job done the same way again for each of many items, or with steps a saved run can't express. |
+| `openmaus-video-studio` | Make one image, one clip or a full edited video (an ad, a UGC-style promo, an explainer, a product demo) with generate_image, generate_video and generate_speech, then cut, voice, caption and check it with ffmpeg. The person approves a storyboard and its price before any clip is made. Use when the person asks for a video, a clip or a video ad, or to edit or stitch their footage. |
+
+**How to load one:** these skills travel as SKILL.md text — read the skill's `prompt` field from the AgentSkill registry (or `vendor/openmausbot/skills/<skill>/SKILL.md`) and follow it as the task playbook. Import more with `POST /api/openmaus/skills/import { markdown }`; install a whole team from one file with `POST /api/openmaus/teams/import`.

@@ -1961,3 +1961,15 @@ try {
 | Task progress updates | Every 5-10 leads |
 | Channel activity logging | 100% of Agent-Reach calls |
 | Database write success rate | ≥ 99% |
+
+---
+
+## OpenMausBot Portable Skills
+
+> Portable skills from the vendored OpenMausBot snapshot (upstream https://github.com/milind-soni/OpenMausBot, Apache-2.0, vendored at `vendor/openmausbot/`). Full instructions for each skill are stored in the `AgentSkill` registry (handler `openmaus-skill-instructions`) and in the embedded catalog `src/lib/openmaus/vendored-skills.ts`. See `docs/openmausbot-integration.md`.
+
+| Skill | What it does |
+|---|---|
+| `openmaus-create-verification-skill` | Create one skill that teaches a bot how to launch, drive, and verify a specific app or project. Use only when the user explicitly asks for a verification skill. |
+
+**How to load one:** these skills travel as SKILL.md text — read the skill's `prompt` field from the AgentSkill registry (or `vendor/openmausbot/skills/<skill>/SKILL.md`) and follow it as the task playbook. Import more with `POST /api/openmaus/skills/import { markdown }`; install a whole team from one file with `POST /api/openmaus/teams/import`.
