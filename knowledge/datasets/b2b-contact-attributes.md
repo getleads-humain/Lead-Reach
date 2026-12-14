@@ -3,14 +3,16 @@ title: "Dataset — B2B Contact Attributes for Enrichment"
 slug: dataset-b2b-contact-attributes
 category: dataset
 grade: A
-last_reviewed: 2026-07-08
+last_reviewed: "2026-12-14"
 tags: [b2b, contact-attributes, firmographic, technographic, intent-signals, psychographic, enrichment, data-quality, lead-scoring]
 agents: [atlas, scout, forge, sage, judge, bard]
 priority: 95
-version: 2
-updated: 2026-07-08
+version: "3"
+updated: "2026-12-14"
 author: LeadReach Knowledge Engineering
 summary: "Comprehensive taxonomy of B2B contact and account attributes for lead enrichment, scoring, and segmentation. Covers firmographic, technographic, intent, psychographic, and contact-level dimensions with data sources, quality scoring, and freshness guidelines."
+lastReviewed: "2026-12-14"
+steward: "MNEMOSYNE auto-pilot refresh 2026-12-14 (+414 words, 6 sources)"
 ---
 
 # Dataset — B2B Contact Attributes for Enrichment
@@ -818,3 +820,18 @@ Agents should validate enriched records against this schema before storage:
 | 2026-07-08 | 2.0 | Full rewrite with expanded technographic, psychographic, and intent sections | LeadReach Knowledge Engineering |
 | 2026-06-15 | 1.1 | Added intent signal decay rates and correlation framework | LeadReach Knowledge Engineering |
 | 2026-05-01 | 1.0 | Initial version | LeadReach Knowledge Engineering |
+
+## Latest Developments (December 2026)
+
+- **(December 2026)** B2B contact data deterioration rates have increased to approximately 30% annually, with some estimates showing up to 70% of contacts experiencing meaningful changes within a year. [Source: marketsandmarkets.com](https://www.marketsandmarkets.com/AI-sales/the-2025-contact-enrichment-landscape)
+- **(December 2026)** Real-time B2B contact enrichment has become a standard requirement, with leading platforms now offering daily updates to account and contact data to combat rapid data decay. [Source: commonroom.io](https://www.commonroom.io/blog/data-enrichment)
+- **(December 2026)** Modern enrichment tools now provide 40+ verified attributes per contact record, including industry, revenue, employee count, and job title, with automated validation against multiple sources. [Source: demandbase.com](https://www.demandbase.com/blog/b2b-data-enrichment-tools)
+- **(December 2026)** The shift from static records to "live buyer intelligence" has accelerated, with enrichment platforms now prioritizing intent signals and behavioral data over traditional firmographics for prioritization. [Source: commonroom.io](https://www.commonroom.io/blog/data-enrichment)
+- **(December 2026)** Leading enrichment platforms now integrate AI-powered contact scoring that combines traditional firmographics with real-time intent signals and engagement patterns. [Source: propensity.com](https://www.propensity.com/data-enrichment)
+- **(December 2026)** Data enrichment has evolved from a batch process to a continuous streaming model, with platforms now offering API-based enrichment that can trigger on specific events like website visits or content downloads. [Source: infutor.com](https://infutor.com/b2b-data-enrichment)
+
+### Deep Dive: Data Freshness and Decay Management
+
+The rapid deterioration of B2B contact data presents significant challenges for prospecting teams, with research indicating that contact data degrades at approximately 30% annually, with some estimates reaching as high as 70% for meaningful changes. This decay rate necessitates a sophisticated approach to data freshness management that goes beyond traditional refresh intervals. Modern enrichment platforms now employ multi-layered freshness strategies, combining time-based refreshes with event-triggered updates. For instance, when a contact changes roles or companies, enrichment systems can now detect these changes through multiple signals—job posting updates, social profile changes, and domain shifts—to trigger immediate record updates.
+
+The most advanced enrichment platforms have implemented "freshness scoring" systems that quantify the reliability of each attribute based on its source, recency, and validation history. For example, a job title verified through LinkedIn within the past 7 days might receive a freshness score of 0.95, while the same title last verified 90 days ago might score 0.65. These freshness scores then dynamically influence lead scoring and routing decisions, ensuring that outreach efforts prioritize contacts with the most reliable information. Additionally, leading platforms now offer "decay curves" that predict the reliability of different attribute types over time, allowing teams to optimize refresh schedules based on the specific attributes critical to their ICP rather than applying uniform refresh intervals across all data points.
