@@ -1,10 +1,10 @@
 ---
 title: "Monthly Knowledge Gap Report — 2026-12"
 category: gap-report
-generated_at: "2026-12-14T01:37:22.300Z"
+generated_at: "2026-12-14T13:13:02.951Z"
 generated_by: "echo"
 report_month: "2026-12"
-total_gaps: 90
+total_gaps: 89
 ---
 
 # Monthly Knowledge Gap Report — 2026-12
@@ -13,7 +13,7 @@ total_gaps: 90
 
 ## 1. Executive Summary
 
-The knowledge base currently contains **286 documents** across 21 categories, indexed into 3642 retrievable chunks. This report identifies **90 gaps** requiring attention: 0 missing industries, 0 missing regions, 0 missing playbooks, 0 missing domain docs, 0 missing methodologies, 0 missing integrations, 0 missing case studies, 0 missing product docs, 0 missing KPIs, 0 missing competitive profiles, 0 missing technology guides, 0 missing buyer intel docs, 0 missing vertical playbooks, 0 missing sales ops docs, 0 quality gaps, and 90 freshness gaps.
+The knowledge base currently contains **287 documents** across 21 categories, indexed into 3648 retrievable chunks. This report identifies **89 gaps** requiring attention: 0 missing industries, 0 missing regions, 0 missing playbooks, 0 missing domain docs, 0 missing methodologies, 0 missing integrations, 0 missing case studies, 0 missing product docs, 0 missing KPIs, 0 missing competitive profiles, 0 missing technology guides, 0 missing buyer intel docs, 0 missing vertical playbooks, 0 missing sales ops docs, 0 quality gaps, and 89 freshness gaps.
 
 **Priority actions this month:**
 - No new docs urgently required this month.
@@ -88,10 +88,11 @@ Documents with grade C or D require refresh or re-authoring.
 |----------|---------------|-------|-------------------|
 | _None — all docs are grade B or higher._ | | | |
 
-## 4. Usage Gaps (218)
+## 4. Usage Gaps (219)
 
 Documents with no incoming links from other knowledge docs. These may be orphaned or underused.
 
+- `agents/mnemosyne.md` — Review for relevance — appears underused; consider adding cross-references from related docs or promoting in agent training
 - `buyer-intel/b2b-buying-signals.md` — Review for relevance — appears underused; consider adding cross-references from related docs or promoting in agent training
 - `buyer-intel/buyer-persona-frameworks.md` — Review for relevance — appears underused; consider adding cross-references from related docs or promoting in agent training
 - `buyer-intel/buying-committee-dynamics.md` — Review for relevance — appears underused; consider adding cross-references from related docs or promoting in agent training
@@ -311,7 +312,7 @@ Documents with no incoming links from other knowledge docs. These may be orphane
 - `vertical-playbooks/nonprofit-vertical-playbook.md` — Review for relevance — appears underused; consider adding cross-references from related docs or promoting in agent training
 - `vertical-playbooks/saas-vertical-playbook.md` — Review for relevance — appears underused; consider adding cross-references from related docs or promoting in agent training
 
-## 5. Freshness Gaps (90)
+## 5. Freshness Gaps (89)
 
 Documents not reviewed in 180+ days. Data may be stale.
 
@@ -361,7 +362,6 @@ Documents not reviewed in 180+ days. Data may be stale.
 - `industries/pharmaceutical.md` (last reviewed: unknown) — Add last_reviewed frontmatter and refresh
 - `industries/real-estate-construction.md` (last reviewed: unknown) — Add last_reviewed frontmatter and refresh
 - `industries/real-estate.md` (last reviewed: unknown) — Add last_reviewed frontmatter and refresh
-- `industries/saas-b2b.md` (last reviewed: unknown) — Add last_reviewed frontmatter and refresh
 - `industries/saas.md` (last reviewed: unknown) — Add last_reviewed frontmatter and refresh
 - `industries/telecommunications.md` (last reviewed: unknown) — Add last_reviewed frontmatter and refresh
 - `industries/travel.md` (last reviewed: unknown) — Add last_reviewed frontmatter and refresh
@@ -410,18 +410,18 @@ Documents not reviewed in 180+ days. Data may be stale.
 
 | Metric | Value |
 |--------|-------|
-| Total documents | 286 |
-| Total chunks (retrievable) | 3642 |
-| Freshness — fresh (<90 days) | 0 |
+| Total documents | 287 |
+| Total chunks (retrievable) | 3648 |
+| Freshness — fresh (<90 days) | 2 |
 | Freshness — stale (90–180 days) | 184 |
-| Freshness — very stale (180+ days) | 102 |
+| Freshness — very stale (180+ days) | 101 |
 | Embeddings enabled | no (BM25 only) |
 
 ### By Category
 
 | Category | Documents |
 |----------|-----------|
-| agent | 113 |
+| agent | 118 |
 | buyer-intel | 70 |
 | case-study | 102 |
 | competitive-intel | 123 |
@@ -429,7 +429,7 @@ Documents not reviewed in 180+ days. Data may be stale.
 | dataset | 93 |
 | domain | 259 |
 | gap-report | 36 |
-| industry | 602 |
+| industry | 603 |
 | integration | 115 |
 | kpi | 151 |
 | methodology | 127 |
@@ -456,7 +456,7 @@ Documents not reviewed in 180+ days. Data may be stale.
 
 _No new docs required this month._
 
-### 7.2 Existing Docs to Refresh (90)
+### 7.2 Existing Docs to Refresh (89)
 
 - [ ] knowledge/agents/atlas.md — Add last_reviewed frontmatter and refresh
 - [ ] knowledge/agents/bard.md — Add last_reviewed frontmatter and refresh
@@ -504,7 +504,6 @@ _No new docs required this month._
 - [ ] knowledge/industries/pharmaceutical.md — Add last_reviewed frontmatter and refresh
 - [ ] knowledge/industries/real-estate-construction.md — Add last_reviewed frontmatter and refresh
 - [ ] knowledge/industries/real-estate.md — Add last_reviewed frontmatter and refresh
-- [ ] knowledge/industries/saas-b2b.md — Add last_reviewed frontmatter and refresh
 - [ ] knowledge/industries/saas.md — Add last_reviewed frontmatter and refresh
 - [ ] knowledge/industries/telecommunications.md — Add last_reviewed frontmatter and refresh
 - [ ] knowledge/industries/travel.md — Add last_reviewed frontmatter and refresh

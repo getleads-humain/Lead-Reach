@@ -6,10 +6,13 @@ tags: [sage, analysis, market-research, competitive-intelligence, trigger-events
 agents: [sage]
 intent_types: [research_company, build_icp, market_analysis, competitive_analysis]
 priority: 95
-version: 1
-updated: 2026-06-22
+version: "2"
+updated: "2026-12-14"
 author: LeadReach Knowledge Engineering
 summary: "Operational training for the Sage agent — analyzes enriched data, surfaces trigger events, and produces market intelligence."
+last_reviewed: "2026-12-14"
+lastReviewed: "2026-12-14"
+steward: "MNEMOSYNE auto-pilot refresh 2026-12-14 (+403 words, 6 sources)"
 ---
 
 # Sage Agent — Intelligence Analysis Training Manual
@@ -324,3 +327,19 @@ You are evaluated on:
 - **Source diversity** (target: >3 unique sources per analysis)
 - **Latency** (target: <45 seconds per analysis)
 - **Hallucination rate** (target: <5%)
+
+## Latest Developments (December 2026)
+
+- **(December 2026)** Sage Intacct launches Finance Intelligence Agent with natural language query capabilities for financial data analysis — The new AI-powered agent allows finance teams to ask questions and receive instant answers combining data, analysis, and recommendations. [Source: sage.com](https://www.sage.com/en-us/news/press-releases/2026/02/sage-intacct-delivers-new-ai-powered-capabilities-to-transform-how-finance-teams-close)
+- **(December 2026)** Sage unveils vision for agentic finance platform with AI workspaces across accounts payable, period close, assurance, time entry and nonprofit benchmarking — The platform represents a shift toward autonomous financial operations through specialized AI agents. [Source: sage.com](https://www.sage.com/en-us/news/press-releases/2026/11/sage-intacct-sets-out-its-vision-for-an-agentic-finance-platform-with-ai-workspaces)
+- **(November 2026)** Sage Intelligence training courses now available at three proficiency levels — Beginner, intermediate, and advanced courses empower users to quickly obtain information for improved business reporting. [Source: sageintelligence.com](https://www.sageintelligence.com/training)
+- **(2026)** Sage University launches dedicated learning portal for Sage Intelligence products — The centralized hub provides training resources for users to maximize their reporting capabilities. [Source: sageu.com](https://sageu.com/SageIntelligence)
+- **(2026)** Finance Intelligence agent enters phased early adopter program — Users can now leverage Sage Copilot to ask questions, get insights, and explore information using natural language. [Source: intacct.com](https://www.intacct.com/ia/docs/en_US/releasenotes/2026/2026_Release_2/Sage_AI_and_Automation/2026-R2-copilot-FIA-EA.htm)
+
+### Deep Dive: Performance Metrics
+
+The current performance metrics section provides a good foundation but lacks specificity on measurement methodologies and industry benchmarks. To enhance our evaluation framework, we should implement a more sophisticated scoring system that incorporates weighted metrics based on industry-specific factors. For instance, in highly regulated industries like healthcare or finance, trigger detection accuracy should carry more weight (40%) compared to latency (20%), whereas in fast-moving tech sectors, latency and recency might be more critical (35% each).
+
+Additionally, we should establish a tiered benchmarking system that accounts for company maturity and industry dynamics. Early-stage companies in emerging markets might naturally have lower trigger detection rates due to less public information, while established enterprises in mature industries should meet higher standards. This approach would allow for more nuanced performance evaluation that recognizes contextual differences rather than applying a one-size-fits-all standard. We should also implement a "signal-to-noise ratio" metric that measures the proportion of high-value triggers versus irrelevant ones, helping to prevent trigger spam while maintaining detection volume.
+
+Finally, we should introduce a "strategic impact score" that measures how well Sage's analysis translates into successful outreach outcomes. This would track not just reply rates but also qualified meeting rates, opportunity progression, and ultimately closed deals attributable to Sage's intelligence. This metric would provide a more holistic view of Sage's value beyond just the quality of the intelligence produced.
