@@ -2,8 +2,12 @@
 title: Gong Competitive Profile
 category: competitive-intel
 grade: B
-last_reviewed: 2026-07-10
+last_reviewed: "2026-12-14"
 tags: [competitive, battle-card, gong]
+lastReviewed: "2026-12-14"
+updated: "2026-12-14"
+version: "2"
+steward: "MNEMOSYNE auto-pilot refresh 2026-12-14 (+356 words, 6 sources)"
 ---
 
 # Gong Competitive Profile
@@ -484,3 +488,17 @@ Gong's approach is necessary but not sufficient. Understanding your pipeline is 
 | "Forecast with 85-95% accuracy" | "Generate enough pipeline that precision matters less — 2x coverage beats 95% accuracy" |
 | "4,500+ companies trust Gong" | "Trust Gong to analyze; trust LeadReach to generate — together or alone" |
 | "Full revenue intelligence platform" | "Full pipeline generation platform — Gong is the dashboard; LeadReach is the engine" |
+
+## Latest Developments (December 2026)
+
+- **(December 2026)** Gong has implemented consumption-based pricing for AI features, with adoption increasing 27% year-over-year as buyers prefer flexible payment models over traditional seat-based pricing. [Source: gong.io/trends](https://www.gong.io/trends)
+- **(December 2026)** Gong's total headcount has grown 60.4% from 1,357 employees in 2023 to 2,176 in 2026, ranking #47 on the 100 fastest growing companies in the US. [Source: reveliolabs.com/companies/gong-io/employees](https://www.reveliolabs.com/companies/gong-io/employees)
+- **(December 2026)** Gong processed 20.6 million sales conversations in 2026, revealing buyer habits, AI trends, and deal insights through its revenue intelligence platform. [Source: gong.io](https://www.gong.io)
+- **(December 2026)** Despite macroeconomic challenges, Gong has surpassed a major ARR milestone and showing re-acceleration in growth after earlier slowdown, indicating strong market position. [Source: builtin.com/company/gong/faq/stability-growth](https://builtin.com/company/gong/faq/stability-growth)
+- **(December 2026)** AI-driven layoffs in 2025 totaled over 1.2 million, with less than 5% primarily attributable to AI automation, suggesting Gong's AI capabilities are augmenting rather than replacing sales roles. [Source: gong.io/blog/gong-labs-trends-june-2026-ai-vs-jobs](https://www.gong.io/blog/gong-labs-trends-june-2026-ai-vs-jobs)
+
+### Deep Dive: Pricing & Packaging Evolution
+
+Gong's pricing strategy is undergoing significant transformation in response to market demands and competitive pressures. The most notable shift is the rapid adoption of consumption-based pricing for AI features, which has grown 27% in the past year. This model allows customers to pay only for the AI processing and insights they consume rather than committing to per-seat annual contracts, making Gong more accessible to smaller teams while maintaining high margins for enterprise customers. This pricing evolution positions Gong to compete more effectively with emerging AI-native competitors like LeadReach that offer flexible consumption models.
+
+The company's headcount growth of 60.4% since 2023 (from 1,357 to 2,176 employees) indicates significant investment in both technical capabilities and customer-facing teams. This expansion suggests Gong is preparing for IPO while simultaneously addressing the growing complexity of its AI models and customer support requirements. The employee count growth also reflects Gong's strategy of maintaining deep technical expertise in its Israeli R&D center while expanding its enterprise sales and customer success presence in key markets. This staffing model allows Gong to maintain its technological edge while scaling customer operations, a balance that has become increasingly important as the company moves toward profitability and potential public listing.
