@@ -1,7 +1,7 @@
 ---
 title: "Monthly Knowledge Gap Report — 2026-12"
 category: gap-report
-generated_at: "2026-12-14T14:28:12.743Z"
+generated_at: "2026-12-14T17:25:36.699Z"
 generated_by: "echo"
 report_month: "2026-12"
 total_gaps: 0
