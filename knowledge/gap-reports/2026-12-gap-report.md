@@ -1,10 +1,10 @@
 ---
 title: "Monthly Knowledge Gap Report — 2026-12"
 category: gap-report
-generated_at: "2026-12-14T13:13:02.951Z"
+generated_at: "2026-12-14T14:28:12.743Z"
 generated_by: "echo"
 report_month: "2026-12"
-total_gaps: 89
+total_gaps: 0
 ---
 
 # Monthly Knowledge Gap Report — 2026-12
@@ -13,7 +13,7 @@ total_gaps: 89
 
 ## 1. Executive Summary
 
-The knowledge base currently contains **287 documents** across 21 categories, indexed into 3648 retrievable chunks. This report identifies **89 gaps** requiring attention: 0 missing industries, 0 missing regions, 0 missing playbooks, 0 missing domain docs, 0 missing methodologies, 0 missing integrations, 0 missing case studies, 0 missing product docs, 0 missing KPIs, 0 missing competitive profiles, 0 missing technology guides, 0 missing buyer intel docs, 0 missing vertical playbooks, 0 missing sales ops docs, 0 quality gaps, and 89 freshness gaps.
+The knowledge base currently contains **279 documents** across 20 categories, indexed into 3580 retrievable chunks. This report identifies **0 gaps** requiring attention: 0 missing industries, 0 missing regions, 0 missing playbooks, 0 missing domain docs, 0 missing methodologies, 0 missing integrations, 0 missing case studies, 0 missing product docs, 0 missing KPIs, 0 missing competitive profiles, 0 missing technology guides, 0 missing buyer intel docs, 0 missing vertical playbooks, 0 missing sales ops docs, 0 quality gaps, and 0 freshness gaps.
 
 **Priority actions this month:**
 - No new docs urgently required this month.
@@ -88,7 +88,7 @@ Documents with grade C or D require refresh or re-authoring.
 |----------|---------------|-------|-------------------|
 | _None — all docs are grade B or higher._ | | | |
 
-## 4. Usage Gaps (219)
+## 4. Usage Gaps (211)
 
 Documents with no incoming links from other knowledge docs. These may be orphaned or underused.
 
@@ -295,14 +295,6 @@ Documents with no incoming links from other knowledge docs. These may be orphane
 - `templates/qualification-framework-templates.md` — Review for relevance — appears underused; consider adding cross-references from related docs or promoting in agent training
 - `templates/report-templates.md` — Review for relevance — appears underused; consider adding cross-references from related docs or promoting in agent training
 - `templates/roi-calculator-templates.md` — Review for relevance — appears underused; consider adding cross-references from related docs or promoting in agent training
-- `tools/atlas.md` — Review for relevance — appears underused; consider adding cross-references from related docs or promoting in agent training
-- `tools/bard.md` — Review for relevance — appears underused; consider adding cross-references from related docs or promoting in agent training
-- `tools/echo.md` — Review for relevance — appears underused; consider adding cross-references from related docs or promoting in agent training
-- `tools/flow.md` — Review for relevance — appears underused; consider adding cross-references from related docs or promoting in agent training
-- `tools/forge.md` — Review for relevance — appears underused; consider adding cross-references from related docs or promoting in agent training
-- `tools/judge.md` — Review for relevance — appears underused; consider adding cross-references from related docs or promoting in agent training
-- `tools/sage.md` — Review for relevance — appears underused; consider adding cross-references from related docs or promoting in agent training
-- `tools/scout.md` — Review for relevance — appears underused; consider adding cross-references from related docs or promoting in agent training
 - `vertical-playbooks/ecommerce-vertical-playbook.md` — Review for relevance — appears underused; consider adding cross-references from related docs or promoting in agent training
 - `vertical-playbooks/education-vertical-playbook.md` — Review for relevance — appears underused; consider adding cross-references from related docs or promoting in agent training
 - `vertical-playbooks/fintech-vertical-playbook.md` — Review for relevance — appears underused; consider adding cross-references from related docs or promoting in agent training
@@ -312,143 +304,54 @@ Documents with no incoming links from other knowledge docs. These may be orphane
 - `vertical-playbooks/nonprofit-vertical-playbook.md` — Review for relevance — appears underused; consider adding cross-references from related docs or promoting in agent training
 - `vertical-playbooks/saas-vertical-playbook.md` — Review for relevance — appears underused; consider adding cross-references from related docs or promoting in agent training
 
-## 5. Freshness Gaps (89)
+## 5. Freshness Gaps (0)
 
 Documents not reviewed in 180+ days. Data may be stale.
 
-- `agents/atlas.md` (last reviewed: unknown) — Add last_reviewed frontmatter and refresh
-- `agents/bard.md` (last reviewed: unknown) — Add last_reviewed frontmatter and refresh
-- `agents/echo.md` (last reviewed: unknown) — Add last_reviewed frontmatter and refresh
-- `agents/flow.md` (last reviewed: unknown) — Add last_reviewed frontmatter and refresh
-- `agents/forge.md` (last reviewed: unknown) — Add last_reviewed frontmatter and refresh
-- `agents/judge.md` (last reviewed: unknown) — Add last_reviewed frontmatter and refresh
-- `agents/sage.md` (last reviewed: unknown) — Add last_reviewed frontmatter and refresh
-- `agents/scout.md` (last reviewed: unknown) — Add last_reviewed frontmatter and refresh
-- `compliance/global-regulations.md` (last reviewed: unknown) — Add last_reviewed frontmatter and refresh
-- `datasets/few-shot-examples.md` (last reviewed: unknown) — Add last_reviewed frontmatter and refresh
-- `domain/b2b-lead-generation-core-theory.md` (last reviewed: unknown) — Add last_reviewed frontmatter and refresh
-- `domain/data-enrichment-methodology.md` (last reviewed: unknown) — Add last_reviewed frontmatter and refresh
-- `domain/icp-design-scoring-methodology.md` (last reviewed: unknown) — Add last_reviewed frontmatter and refresh
-- `domain/lead-qualification-frameworks.md` (last reviewed: unknown) — Add last_reviewed frontmatter and refresh
-- `domain/outreach-methodology-cold-email-sequences.md` (last reviewed: unknown) — Add last_reviewed frontmatter and refresh
-- `domain/trigger-events-detection-timing.md` (last reviewed: unknown) — Add last_reviewed frontmatter and refresh
-- `industries/agriculture-food-trade.md` (last reviewed: unknown) — Add last_reviewed frontmatter and refresh
-- `industries/ai-infrastructure.md` (last reviewed: unknown) — Add last_reviewed frontmatter and refresh
-- `industries/automotive.md` (last reviewed: unknown) — Add last_reviewed frontmatter and refresh
-- `industries/cleantech-sustainability.md` (last reviewed: unknown) — Add last_reviewed frontmatter and refresh
-- `industries/construction.md` (last reviewed: unknown) — Add last_reviewed frontmatter and refresh
-- `industries/cybersecurity.md` (last reviewed: unknown) — Add last_reviewed frontmatter and refresh
-- `industries/dev-tools.md` (last reviewed: unknown) — Add last_reviewed frontmatter and refresh
-- `industries/ecommerce-dtc.md` (last reviewed: unknown) — Add last_reviewed frontmatter and refresh
-- `industries/ecommerce-retail.md` (last reviewed: unknown) — Add last_reviewed frontmatter and refresh
-- `industries/education.md` (last reviewed: unknown) — Add last_reviewed frontmatter and refresh
-- `industries/energy-utilities.md` (last reviewed: unknown) — Add last_reviewed frontmatter and refresh
-- `industries/energy.md` (last reviewed: unknown) — Add last_reviewed frontmatter and refresh
-- `industries/financial-services.md` (last reviewed: unknown) — Add last_reviewed frontmatter and refresh
-- `industries/fintech.md` (last reviewed: unknown) — Add last_reviewed frontmatter and refresh
-- `industries/gaming.md` (last reviewed: unknown) — Add last_reviewed frontmatter and refresh
-- `industries/government-public-sector.md` (last reviewed: unknown) — Add last_reviewed frontmatter and refresh
-- `industries/healthcare-life-sciences.md` (last reviewed: unknown) — Add last_reviewed frontmatter and refresh
-- `industries/healthtech.md` (last reviewed: unknown) — Add last_reviewed frontmatter and refresh
-- `industries/hospitality-travel.md` (last reviewed: unknown) — Add last_reviewed frontmatter and refresh
-- `industries/insurance.md` (last reviewed: unknown) — Add last_reviewed frontmatter and refresh
-- `industries/legal-services.md` (last reviewed: unknown) — Add last_reviewed frontmatter and refresh
-- `industries/logistics-supply-chain.md` (last reviewed: unknown) — Add last_reviewed frontmatter and refresh
-- `industries/logistics.md` (last reviewed: unknown) — Add last_reviewed frontmatter and refresh
-- `industries/manufacturing.md` (last reviewed: unknown) — Add last_reviewed frontmatter and refresh
-- `industries/media-entertainment.md` (last reviewed: unknown) — Add last_reviewed frontmatter and refresh
-- `industries/media.md` (last reviewed: unknown) — Add last_reviewed frontmatter and refresh
-- `industries/nonprofit-ngo.md` (last reviewed: unknown) — Add last_reviewed frontmatter and refresh
-- `industries/pharmaceutical.md` (last reviewed: unknown) — Add last_reviewed frontmatter and refresh
-- `industries/real-estate-construction.md` (last reviewed: unknown) — Add last_reviewed frontmatter and refresh
-- `industries/real-estate.md` (last reviewed: unknown) — Add last_reviewed frontmatter and refresh
-- `industries/saas.md` (last reviewed: unknown) — Add last_reviewed frontmatter and refresh
-- `industries/telecommunications.md` (last reviewed: unknown) — Add last_reviewed frontmatter and refresh
-- `industries/travel.md` (last reviewed: unknown) — Add last_reviewed frontmatter and refresh
-- `playbooks/find-suppliers-in-country.md` (last reviewed: unknown) — Add last_reviewed frontmatter and refresh
-- `playbooks/research-specific-company.md` (last reviewed: unknown) — Add last_reviewed frontmatter and refresh
-- `regions/africa.md` (last reviewed: unknown) — Add last_reviewed frontmatter and refresh
-- `regions/australia-nz.md` (last reviewed: unknown) — Add last_reviewed frontmatter and refresh
-- `regions/australia.md` (last reviewed: unknown) — Add last_reviewed frontmatter and refresh
-- `regions/brazil.md` (last reviewed: unknown) — Add last_reviewed frontmatter and refresh
-- `regions/canada.md` (last reviewed: unknown) — Add last_reviewed frontmatter and refresh
-- `regions/china.md` (last reviewed: unknown) — Add last_reviewed frontmatter and refresh
-- `regions/colombia.md` (last reviewed: unknown) — Add last_reviewed frontmatter and refresh
-- `regions/dach.md` (last reviewed: unknown) — Add last_reviewed frontmatter and refresh
-- `regions/eu-gdpr.md` (last reviewed: unknown) — Add last_reviewed frontmatter and refresh
-- `regions/european-union.md` (last reviewed: unknown) — Add last_reviewed frontmatter and refresh
-- `regions/india.md` (last reviewed: unknown) — Add last_reviewed frontmatter and refresh
-- `regions/indonesia.md` (last reviewed: unknown) — Add last_reviewed frontmatter and refresh
-- `regions/israel.md` (last reviewed: unknown) — Add last_reviewed frontmatter and refresh
-- `regions/japan.md` (last reviewed: unknown) — Add last_reviewed frontmatter and refresh
-- `regions/kenya.md` (last reviewed: unknown) — Add last_reviewed frontmatter and refresh
-- `regions/latam-brazil.md` (last reviewed: unknown) — Add last_reviewed frontmatter and refresh
-- `regions/latam-mexico.md` (last reviewed: unknown) — Add last_reviewed frontmatter and refresh
-- `regions/latin-america.md` (last reviewed: unknown) — Add last_reviewed frontmatter and refresh
-- `regions/mena.md` (last reviewed: unknown) — Add last_reviewed frontmatter and refresh
-- `regions/mexico.md` (last reviewed: unknown) — Add last_reviewed frontmatter and refresh
-- `regions/middle-east-north-africa.md` (last reviewed: unknown) — Add last_reviewed frontmatter and refresh
-- `regions/new-zealand.md` (last reviewed: unknown) — Add last_reviewed frontmatter and refresh
-- `regions/nigeria.md` (last reviewed: unknown) — Add last_reviewed frontmatter and refresh
-- `regions/nordics.md` (last reviewed: unknown) — Add last_reviewed frontmatter and refresh
-- `regions/philippines.md` (last reviewed: unknown) — Add last_reviewed frontmatter and refresh
-- `regions/saudi-arabia.md` (last reviewed: unknown) — Add last_reviewed frontmatter and refresh
-- `regions/sea.md` (last reviewed: unknown) — Add last_reviewed frontmatter and refresh
-- `regions/south-africa.md` (last reviewed: unknown) — Add last_reviewed frontmatter and refresh
-- `regions/south-korea.md` (last reviewed: unknown) — Add last_reviewed frontmatter and refresh
-- `regions/taiwan.md` (last reviewed: unknown) — Add last_reviewed frontmatter and refresh
-- `regions/uae.md` (last reviewed: unknown) — Add last_reviewed frontmatter and refresh
-- `regions/uk.md` (last reviewed: unknown) — Add last_reviewed frontmatter and refresh
-- `regions/united-kingdom.md` (last reviewed: unknown) — Add last_reviewed frontmatter and refresh
-- `regions/united-states.md` (last reviewed: unknown) — Add last_reviewed frontmatter and refresh
-- `regions/us.md` (last reviewed: unknown) — Add last_reviewed frontmatter and refresh
-- `regions/vietnam.md` (last reviewed: unknown) — Add last_reviewed frontmatter and refresh
-- `templates/prompt-schemas.md` (last reviewed: unknown) — Add last_reviewed frontmatter and refresh
-- `tools/data-sources-catalog.md` (last reviewed: unknown) — Add last_reviewed frontmatter and refresh
+_All docs have been reviewed within the last 180 days._
 
 ## 6. Knowledge Base Statistics
 
 | Metric | Value |
 |--------|-------|
-| Total documents | 287 |
-| Total chunks (retrievable) | 3648 |
-| Freshness — fresh (<90 days) | 2 |
-| Freshness — stale (90–180 days) | 184 |
-| Freshness — very stale (180+ days) | 101 |
+| Total documents | 279 |
+| Total chunks (retrievable) | 3580 |
+| Freshness — fresh (<90 days) | 100 |
+| Freshness — stale (90–180 days) | 175 |
+| Freshness — very stale (180+ days) | 4 |
 | Embeddings enabled | no (BM25 only) |
 
 ### By Category
 
 | Category | Documents |
 |----------|-----------|
-| agent | 118 |
+| agent | 126 |
 | buyer-intel | 70 |
 | case-study | 102 |
 | competitive-intel | 123 |
-| compliance | 109 |
-| dataset | 93 |
-| domain | 259 |
+| compliance | 110 |
+| dataset | 94 |
+| domain | 265 |
 | gap-report | 36 |
-| industry | 603 |
+| industry | 636 |
 | integration | 115 |
 | kpi | 151 |
 | methodology | 127 |
-| playbook | 405 |
+| playbook | 407 |
 | product | 127 |
-| region | 456 |
+| region | 493 |
 | sales-ops | 111 |
 | technology | 143 |
-| template | 112 |
-| tool | 118 |
-| training-data | 166 |
+| template | 113 |
+| tool | 127 |
 | vertical-playbook | 104 |
 
 ### By Grade
 
 | Grade | Documents |
 |-------|-----------|
-| B | 780 |
-| A | 1502 |
+| B | 781 |
+| A | 1510 |
 
 ## 7. Recommendations
 
@@ -456,97 +359,9 @@ Documents not reviewed in 180+ days. Data may be stale.
 
 _No new docs required this month._
 
-### 7.2 Existing Docs to Refresh (89)
+### 7.2 Existing Docs to Refresh (0)
 
-- [ ] knowledge/agents/atlas.md — Add last_reviewed frontmatter and refresh
-- [ ] knowledge/agents/bard.md — Add last_reviewed frontmatter and refresh
-- [ ] knowledge/agents/echo.md — Add last_reviewed frontmatter and refresh
-- [ ] knowledge/agents/flow.md — Add last_reviewed frontmatter and refresh
-- [ ] knowledge/agents/forge.md — Add last_reviewed frontmatter and refresh
-- [ ] knowledge/agents/judge.md — Add last_reviewed frontmatter and refresh
-- [ ] knowledge/agents/sage.md — Add last_reviewed frontmatter and refresh
-- [ ] knowledge/agents/scout.md — Add last_reviewed frontmatter and refresh
-- [ ] knowledge/compliance/global-regulations.md — Add last_reviewed frontmatter and refresh
-- [ ] knowledge/datasets/few-shot-examples.md — Add last_reviewed frontmatter and refresh
-- [ ] knowledge/domain/b2b-lead-generation-core-theory.md — Add last_reviewed frontmatter and refresh
-- [ ] knowledge/domain/data-enrichment-methodology.md — Add last_reviewed frontmatter and refresh
-- [ ] knowledge/domain/icp-design-scoring-methodology.md — Add last_reviewed frontmatter and refresh
-- [ ] knowledge/domain/lead-qualification-frameworks.md — Add last_reviewed frontmatter and refresh
-- [ ] knowledge/domain/outreach-methodology-cold-email-sequences.md — Add last_reviewed frontmatter and refresh
-- [ ] knowledge/domain/trigger-events-detection-timing.md — Add last_reviewed frontmatter and refresh
-- [ ] knowledge/industries/agriculture-food-trade.md — Add last_reviewed frontmatter and refresh
-- [ ] knowledge/industries/ai-infrastructure.md — Add last_reviewed frontmatter and refresh
-- [ ] knowledge/industries/automotive.md — Add last_reviewed frontmatter and refresh
-- [ ] knowledge/industries/cleantech-sustainability.md — Add last_reviewed frontmatter and refresh
-- [ ] knowledge/industries/construction.md — Add last_reviewed frontmatter and refresh
-- [ ] knowledge/industries/cybersecurity.md — Add last_reviewed frontmatter and refresh
-- [ ] knowledge/industries/dev-tools.md — Add last_reviewed frontmatter and refresh
-- [ ] knowledge/industries/ecommerce-dtc.md — Add last_reviewed frontmatter and refresh
-- [ ] knowledge/industries/ecommerce-retail.md — Add last_reviewed frontmatter and refresh
-- [ ] knowledge/industries/education.md — Add last_reviewed frontmatter and refresh
-- [ ] knowledge/industries/energy-utilities.md — Add last_reviewed frontmatter and refresh
-- [ ] knowledge/industries/energy.md — Add last_reviewed frontmatter and refresh
-- [ ] knowledge/industries/financial-services.md — Add last_reviewed frontmatter and refresh
-- [ ] knowledge/industries/fintech.md — Add last_reviewed frontmatter and refresh
-- [ ] knowledge/industries/gaming.md — Add last_reviewed frontmatter and refresh
-- [ ] knowledge/industries/government-public-sector.md — Add last_reviewed frontmatter and refresh
-- [ ] knowledge/industries/healthcare-life-sciences.md — Add last_reviewed frontmatter and refresh
-- [ ] knowledge/industries/healthtech.md — Add last_reviewed frontmatter and refresh
-- [ ] knowledge/industries/hospitality-travel.md — Add last_reviewed frontmatter and refresh
-- [ ] knowledge/industries/insurance.md — Add last_reviewed frontmatter and refresh
-- [ ] knowledge/industries/legal-services.md — Add last_reviewed frontmatter and refresh
-- [ ] knowledge/industries/logistics-supply-chain.md — Add last_reviewed frontmatter and refresh
-- [ ] knowledge/industries/logistics.md — Add last_reviewed frontmatter and refresh
-- [ ] knowledge/industries/manufacturing.md — Add last_reviewed frontmatter and refresh
-- [ ] knowledge/industries/media-entertainment.md — Add last_reviewed frontmatter and refresh
-- [ ] knowledge/industries/media.md — Add last_reviewed frontmatter and refresh
-- [ ] knowledge/industries/nonprofit-ngo.md — Add last_reviewed frontmatter and refresh
-- [ ] knowledge/industries/pharmaceutical.md — Add last_reviewed frontmatter and refresh
-- [ ] knowledge/industries/real-estate-construction.md — Add last_reviewed frontmatter and refresh
-- [ ] knowledge/industries/real-estate.md — Add last_reviewed frontmatter and refresh
-- [ ] knowledge/industries/saas.md — Add last_reviewed frontmatter and refresh
-- [ ] knowledge/industries/telecommunications.md — Add last_reviewed frontmatter and refresh
-- [ ] knowledge/industries/travel.md — Add last_reviewed frontmatter and refresh
-- [ ] knowledge/playbooks/find-suppliers-in-country.md — Add last_reviewed frontmatter and refresh
-- [ ] knowledge/playbooks/research-specific-company.md — Add last_reviewed frontmatter and refresh
-- [ ] knowledge/regions/africa.md — Add last_reviewed frontmatter and refresh
-- [ ] knowledge/regions/australia-nz.md — Add last_reviewed frontmatter and refresh
-- [ ] knowledge/regions/australia.md — Add last_reviewed frontmatter and refresh
-- [ ] knowledge/regions/brazil.md — Add last_reviewed frontmatter and refresh
-- [ ] knowledge/regions/canada.md — Add last_reviewed frontmatter and refresh
-- [ ] knowledge/regions/china.md — Add last_reviewed frontmatter and refresh
-- [ ] knowledge/regions/colombia.md — Add last_reviewed frontmatter and refresh
-- [ ] knowledge/regions/dach.md — Add last_reviewed frontmatter and refresh
-- [ ] knowledge/regions/eu-gdpr.md — Add last_reviewed frontmatter and refresh
-- [ ] knowledge/regions/european-union.md — Add last_reviewed frontmatter and refresh
-- [ ] knowledge/regions/india.md — Add last_reviewed frontmatter and refresh
-- [ ] knowledge/regions/indonesia.md — Add last_reviewed frontmatter and refresh
-- [ ] knowledge/regions/israel.md — Add last_reviewed frontmatter and refresh
-- [ ] knowledge/regions/japan.md — Add last_reviewed frontmatter and refresh
-- [ ] knowledge/regions/kenya.md — Add last_reviewed frontmatter and refresh
-- [ ] knowledge/regions/latam-brazil.md — Add last_reviewed frontmatter and refresh
-- [ ] knowledge/regions/latam-mexico.md — Add last_reviewed frontmatter and refresh
-- [ ] knowledge/regions/latin-america.md — Add last_reviewed frontmatter and refresh
-- [ ] knowledge/regions/mena.md — Add last_reviewed frontmatter and refresh
-- [ ] knowledge/regions/mexico.md — Add last_reviewed frontmatter and refresh
-- [ ] knowledge/regions/middle-east-north-africa.md — Add last_reviewed frontmatter and refresh
-- [ ] knowledge/regions/new-zealand.md — Add last_reviewed frontmatter and refresh
-- [ ] knowledge/regions/nigeria.md — Add last_reviewed frontmatter and refresh
-- [ ] knowledge/regions/nordics.md — Add last_reviewed frontmatter and refresh
-- [ ] knowledge/regions/philippines.md — Add last_reviewed frontmatter and refresh
-- [ ] knowledge/regions/saudi-arabia.md — Add last_reviewed frontmatter and refresh
-- [ ] knowledge/regions/sea.md — Add last_reviewed frontmatter and refresh
-- [ ] knowledge/regions/south-africa.md — Add last_reviewed frontmatter and refresh
-- [ ] knowledge/regions/south-korea.md — Add last_reviewed frontmatter and refresh
-- [ ] knowledge/regions/taiwan.md — Add last_reviewed frontmatter and refresh
-- [ ] knowledge/regions/uae.md — Add last_reviewed frontmatter and refresh
-- [ ] knowledge/regions/uk.md — Add last_reviewed frontmatter and refresh
-- [ ] knowledge/regions/united-kingdom.md — Add last_reviewed frontmatter and refresh
-- [ ] knowledge/regions/united-states.md — Add last_reviewed frontmatter and refresh
-- [ ] knowledge/regions/us.md — Add last_reviewed frontmatter and refresh
-- [ ] knowledge/regions/vietnam.md — Add last_reviewed frontmatter and refresh
-- [ ] knowledge/templates/prompt-schemas.md — Add last_reviewed frontmatter and refresh
-- [ ] knowledge/tools/data-sources-catalog.md — Add last_reviewed frontmatter and refresh
+_No refreshes required this month._
 
 ## 8. Methodology
 

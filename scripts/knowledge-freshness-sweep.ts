@@ -39,7 +39,7 @@ import {
 
 const DEFAULT_TIME_BUDGET_MS = 55 * 60 * 1000; // 55 minutes
 const MAX_RUNS = 40;
-const DOCS_PER_RUN = 12; // engine hard cap
+const STANDING_DOCS_PER_RUN = 12; // daily auto-pilot throughput (engine hard cap)
 const STALL_LIMIT = 2;
 
 function readDocStateCount(): number {
@@ -55,9 +55,12 @@ async function main() {
   // Optional argv[2]: per-invocation time budget in seconds (for chunked runs).
   const budgetSec = parseInt(process.argv[2] ?? '', 10);
   const TIME_BUDGET_MS = Number.isFinite(budgetSec) && budgetSec > 0 ? budgetSec * 1000 : DEFAULT_TIME_BUDGET_MS;
+  // Optional argv[3]: docs per run (engine hard cap is 12).
+  const docsArg = parseInt(process.argv[3] ?? '', 10);
+  const DOCS_PER_RUN = Number.isFinite(docsArg) && docsArg > 0 && docsArg <= 12 ? docsArg : 12;
 
   // 1. Standing config: keep the whole library cycling at 12 docs/day.
-  const cfg = await setStewardConfig({ docsPerRun: DOCS_PER_RUN });
+  const cfg = await setStewardConfig({ docsPerRun: STANDING_DOCS_PER_RUN });
   console.log(
     `[sweep] Standing auto-pilot config: enabled=${cfg.enabled} cadence=${cfg.cadenceHours}h docsPerRun=${cfg.docsPerRun} maxNewDocs=${cfg.maxNewDocsPerRun} | time budget ${Math.round(TIME_BUDGET_MS / 1000)}s | docs already steward-stamped: ${readDocStateCount()}`,
   );

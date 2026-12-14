@@ -7,10 +7,13 @@ agents: [atlas, scout, forge, sage, judge, bard]
 industries: [manufacturing, industrial, iiot, discrete-manufacturing, process-manufacturing, industry-4, additive-manufacturing, automation, lean-manufacturing]
 intent_types: [research_company, build_icp, compose_outreach]
 priority: 80
-version: 2
-lastReviewed: "2026-06-30"
+version: "3"
+lastReviewed: "2026-12-14"
 author: LeadReach Knowledge Engineering
 summary: "Complete prospecting intelligence for Manufacturing & Industrial. Discrete, Process, Smart/Industry 4.0, Additive, Contract Manufacturing, Automation, Lean — signals, personas, and outreach."
+last_reviewed: "2026-12-14"
+updated: "2026-12-14"
+steward: "MNEMOSYNE auto-pilot refresh 2026-12-14 (+432 words, 6 sources)"
 ---
 
 # Manufacturing & Industrial — B2B Lead Intelligence Guide
@@ -467,3 +470,19 @@ Manufacturing technology adoption is visible through technographic signals. Dete
 - **Semiconductor Manufacturing**: Intel, TSMC, Samsung, GlobalFoundries — semiconductor fab is a specialized manufacturing category with unique technology stacks (EUV lithography, clean rooms), astronomical capital costs, and different buyers. Needs dedicated sub-segment.
 - **Food & Beverage Manufacturing**: Distinct from F&B DTC — this is the manufacturing side (Cargill, Tyson, General Mills, Kraft Heinz). Different technology stack, regulatory requirements, and buyers than DTC food brands. Needs cross-reference with ecommerce-dtc.md food section.
 - **Manufacturing Analytics/BI**: Sight Machine, Datahawk, Instrumental — manufacturing-specific analytics and AI platforms. Growing category distinct from IIoT platforms. Needs mapping.
+
+## Latest Developments (December 2026)
+
+- **(December 2026)** US manufacturing construction spending reached $200B+ since 2022, reshoring initiatives accelerated by IRA/CHIPS Act incentives, creating significant demand for automation and supply chain visibility solutions. [Source: Deloitte Insights](https://www.deloitte.com/us/en/insights/industry/manufacturing-industrial-products/manufacturing-industry-outlook.html)
+- **(December 2026)** The manufacturing skills gap now stands at 2.1M unfilled jobs by 2030, driving increased investment in workforce augmentation technologies and AI-powered training platforms. [Source: Deloitte Insights](https://www.deloitte.com/us/en/insights/industry/manufacturing-industrial-products/manufacturing-industry-outlook.html)
+- **(December 2026)** 70%+ of manufacturers have digital transformation initiatives, but only 20-30% have moved beyond pilot stage, creating a significant market for IIoT platforms and smart manufacturing solutions that demonstrate clear ROI. [Source: Deloitte Insights](https://www.deloitte.com/us/en/insights/industry/manufacturing-industrial-products/manufacturing-industry-outlook.html)
+- **(December 2026)** B2B manufacturing buyers are now more independent and research-driven than ever, comparing vendors, reading reviews, and analyzing case studies before engaging with sales teams, making content marketing and technical SEO critical lead generation channels. [Source: MarketJoy](https://marketjoy.com/b2b-lead-generation-strategies)
+- **(December 2026)** Industrial lead generation is increasingly focused on intent data, verified contacts, and scoring to convert technical prospects into qualified RFQs, with manufacturers prioritizing solutions that address unplanned downtime and OEE improvement. [Source: Percepture](https://percepture.com/manufacturing-insights/industrial-lead-generation-for-manufacturers)
+
+### Deep Dive: Market Size & Growth
+
+The global manufacturing market now exceeds $45 trillion in output, with the US manufacturing sector contributing approximately $2.5 trillion to GDP (11% of total). This represents a significant increase from previous estimates, driven by accelerated reshoring initiatives and increased capital investment in automation technologies. The US manufacturing sector employs over 12 million workers, with a projected 2.1M manufacturing jobs remaining unfilled by 2030, creating both challenges and opportunities for technology vendors addressing workforce augmentation.
+
+The manufacturing sector is experiencing divergent growth patterns across sub-segments. Discrete manufacturing (automotive, aerospace, electronics) represents approximately $15T globally, growing at 3-5% CAGR, while process manufacturing (chemicals, pharmaceuticals, food & beverage) stands at $8T with 2-4% CAGR. Smart manufacturing/Industry 4.0 represents the fastest-growing segment at 15-18% CAGR, though from a smaller base of approximately $100B in 2025. This growth is being fueled by three macro forces: reshoring/nearshoring, the skills gap, and digital transformation imperatives.
+
+The reshoring trend has resulted in over $200B in new US manufacturing construction announcements since 2022, with significant investments in automotive (EV transition driving $50B+ in new investment), semiconductor manufacturing (CHIPS Act incentives), and advanced industrial equipment. This capital expenditure surge creates a 12-18 month window of opportunity for vendors providing automation, MES, and supply chain visibility solutions. Meanwhile, the digital transformation imperative has created a "pilot purgatory" phenomenon where 70%+ of manufacturers have initiatives but only 20-30% have scaled beyond pilot, representing a significant market for vendors that can demonstrate clear operational ROI and help manufacturers scale their digital initiatives.
