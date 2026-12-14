@@ -13,6 +13,8 @@
  *   - GET  /api/knowledge/doc?path=...
  *   - GET  /api/knowledge/gap-report
  *   - POST /api/knowledge/gap-report  (regenerate)
+ *   - GET  /api/knowledge/steward    (auto-pilot status + run history)
+ *   - POST /api/knowledge/steward    (run_now | pause | resume | configure)
  */
 
 import React, { useEffect, useState, useCallback } from 'react';
@@ -96,6 +98,70 @@ interface SearchResult {
   grade?: string;
   lastReviewed?: string;
   tags?: string[];
+}
+
+interface StewardDocUpdate {
+  path: string;
+  title: string;
+  wordsBefore: number;
+  wordsAfter: number;
+  wordsDelta: number;
+  sectionsAdded: number;
+  sourcesCited: number;
+  engine: string;
+  mode: 'web-researched' | 'knowledge-refresh';
+}
+
+interface StewardRunRecord {
+  ran: boolean;
+  ok?: boolean;
+  blocked?: boolean;
+  runId?: string;
+  trigger?: string;
+  startedAt?: string;
+  durationMs?: number;
+  docsRefreshed?: number;
+  docsAuthored?: number;
+  wordsAdded?: number;
+  sectionsAdded?: number;
+  sourcesCited?: number;
+  docUpdates?: StewardDocUpdate[];
+  authored?: Array<{ path: string; title: string }>;
+  gapCandidatesRemaining?: number;
+  error?: string;
+  nextRunAt?: string;
+}
+
+interface StewardStatusData {
+  enabled: boolean;
+  cadenceHours: number;
+  docsPerRun: number;
+  maxNewDocsPerRun: number;
+  lastRunAt: string | null;
+  lastRunId: string | null;
+  nextRunAt: string | null;
+  running: boolean;
+  totalRuns: number;
+  totalDocsImproved: number;
+  totalDocsAuthored: number;
+  totalWordsAdded: number;
+  totalSectionsAdded: number;
+  totalSourcesCited: number;
+  consecutiveBlocked: number;
+  agent: { name: string; avatar: string; color: string; department: string; role: string } | null;
+}
+
+function fmtDateTime(iso: string | null | undefined): string {
+  if (!iso) return '—';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '—';
+  return d.toLocaleString(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+}
+
+function fmtDuration(ms: number | undefined): string {
+  if (!ms || ms < 0) return '—';
+  if (ms < 60_000) return `${Math.round(ms / 1000)}s`;
+  return `${Math.floor(ms / 60_000)}m ${Math.round((ms % 60_000) / 1000)}s`;
 }
 
 interface GapReportResponse {
@@ -192,11 +258,15 @@ export default function KnowledgeAdminPage() {
   const [loadingList, setLoadingList] = useState(true);
   const [gapReport, setGapReport] = useState<GapReportResponse | null>(null);
   const [generatingGap, setGeneratingGap] = useState(false);
-  const [activeTab, setActiveTab] = useState('browse');
+  const [activeTab, setActiveTab] = useState('autopilot');
   const [precomputing, setPrecomputing] = useState(false);
   const [precomputeMsg, setPrecomputeMsg] = useState<string | null>(null);
   const [activeSubCategory, setActiveSubCategory] = useState<string | null>(null);
   const [collapsedSections, setCollapsedSections] = useState<Record<string, boolean>>({});
+  const [steward, setSteward] = useState<StewardStatusData | null>(null);
+  const [stewardHistory, setStewardHistory] = useState<StewardRunRecord[]>([]);
+  const [stewardBusy, setStewardBusy] = useState(false);
+  const [stewardMsg, setStewardMsg] = useState<string | null>(null);
 
   useEffect(() => { setMounted(true); }, []);
 
@@ -311,6 +381,99 @@ export default function KnowledgeAdminPage() {
     }
   };
 
+  const loadSteward = useCallback(async () => {
+    try {
+      const resp = await fetch('/api/knowledge/steward');
+      const data = await resp.json();
+      if (data.ok) {
+        setSteward(data.status);
+        setStewardHistory(data.history ?? []);
+      }
+    } catch (err) {
+      console.error('Failed to load steward status:', err);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (activeTab !== 'autopilot') return;
+    // Defer the initial fetch to a timer callback (avoids synchronous
+    // setState cascades inside the effect body) and poll every 30s.
+    const initial = setTimeout(() => void loadSteward(), 0);
+    const poll = setInterval(() => void loadSteward(), 30_000);
+    return () => {
+      clearTimeout(initial);
+      clearInterval(poll);
+    };
+  }, [activeTab, loadSteward]);
+
+  const runStewardNow = async () => {
+    setStewardBusy(true);
+    setStewardMsg('Steward running — researching the live web and deepening documents…');
+    try {
+      const resp = await fetch('/api/knowledge/steward', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'run_now' }),
+      });
+      const data = await resp.json();
+      if (data.ok && data.result?.ran) {
+        const r = data.result as StewardRunRecord;
+        setStewardMsg(
+          r.ok
+            ? `Run complete — ${r.docsRefreshed} doc(s) deepened (+${(r.wordsAdded ?? 0).toLocaleString()} words, ${r.sourcesCited ?? 0} sources), ${r.docsAuthored ?? 0} gap doc(s) authored.`
+            : `Run did not complete: ${r.error ?? 'unknown error'}`,
+        );
+      } else if (data.ok) {
+        setStewardMsg(data.result?.reason ?? 'Steward was not able to run now.');
+      } else {
+        setStewardMsg(`Error: ${data.error}`);
+      }
+      await loadSteward();
+      void loadStats();
+      void loadList();
+    } catch (err) {
+      setStewardMsg(`Error: ${(err as Error).message}`);
+    } finally {
+      setStewardBusy(false);
+    }
+  };
+
+  const toggleSteward = async () => {
+    if (!steward) return;
+    setStewardBusy(true);
+    try {
+      const action = steward.enabled ? 'pause' : 'resume';
+      await fetch('/api/knowledge/steward', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action }),
+      });
+      setStewardMsg(action === 'pause' ? 'Auto-pilot paused — daily updates suspended.' : 'Auto-pilot resumed — next update scheduled immediately.');
+      await loadSteward();
+    } catch (err) {
+      setStewardMsg(`Error: ${(err as Error).message}`);
+    } finally {
+      setStewardBusy(false);
+    }
+  };
+
+  const setStewardCadence = async (cadenceHours: number) => {
+    setStewardBusy(true);
+    try {
+      await fetch('/api/knowledge/steward', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'configure', config: { cadenceHours } }),
+      });
+      setStewardMsg(`Cadence set to every ${cadenceHours}h.`);
+      await loadSteward();
+    } catch (err) {
+      setStewardMsg(`Error: ${(err as Error).message}`);
+    } finally {
+      setStewardBusy(false);
+    }
+  };
+
   useEffect(() => {
     if (activeTab === 'gap-report' && !gapReport) {
       void loadGapReport();
@@ -337,6 +500,7 @@ export default function KnowledgeAdminPage() {
   };
 
   const tabItems = [
+    { id: 'autopilot', label: 'Auto-Pilot', icon: Bot },
     { id: 'browse', label: 'Browse', icon: Layers },
     { id: 'search', label: 'Search', icon: Search },
     { id: 'stats', label: 'Stats', icon: BarChart3 },
@@ -445,6 +609,235 @@ export default function KnowledgeAdminPage() {
 
       {/* ── Main Content ── */}
       <main className="relative max-w-[1400px] mx-auto px-6 lg:px-8 py-6 lg:py-8">
+
+        {/* ═══════════════════════════════════════════════════
+            AUTO-PILOT TAB (MNEMOSYNE — Knowledge Steward)
+        ═══════════════════════════════════════════════════ */}
+        {activeTab === 'autopilot' && (
+          <div className="space-y-6">
+            {/* Steward banner */}
+            <div className="rounded-xl bg-card border border-border overflow-hidden">
+              <div className="px-6 py-5 flex flex-wrap items-center justify-between gap-4">
+                <div className="flex items-center gap-4">
+                  <div className="p-3 rounded-xl bg-gradient-to-br from-violet-500 to-fuchsia-500 shadow-lg shadow-violet-500/20">
+                    <span className="text-2xl leading-none">{steward?.agent?.avatar ?? '📚'}</span>
+                  </div>
+                  <div>
+                    <div className="flex items-center gap-2.5 flex-wrap">
+                      <h3 className="text-lg font-bold text-foreground">{steward?.agent?.name ?? 'MNEMOSYNE'}</h3>
+                      <span
+                        className={`text-[11px] font-bold uppercase tracking-wider px-2.5 py-1 rounded-full border ${
+                          steward?.enabled
+                            ? 'bg-emerald-100 dark:bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 border-emerald-300 dark:border-emerald-500/30'
+                            : 'bg-amber-100 dark:bg-amber-500/10 text-amber-700 dark:text-amber-400 border-amber-300 dark:border-amber-500/30'
+                        }`}
+                      >
+                        {steward ? (steward.enabled ? 'Auto-Pilot On' : 'Paused') : 'Loading…'}
+                      </span>
+                      {steward?.running && (
+                        <span className="text-[11px] font-bold uppercase tracking-wider px-2.5 py-1 rounded-full border bg-violet-100 dark:bg-violet-500/10 text-violet-700 dark:text-violet-400 border-violet-300 dark:border-violet-500/30">
+                          Updating Now
+                        </span>
+                      )}
+                    </div>
+                    <p className="text-sm text-muted-foreground mt-1">
+                      {steward?.agent?.role ?? 'Knowledge Base Steward — Auto-Pilot Curator'}
+                    </p>
+                    <p className="text-xs text-muted-foreground/80 mt-0.5">
+                      {steward?.agent?.department ?? 'Technology'} department · updates the corpus on a daily automatic cycle — no human trigger needed.
+                    </p>
+                  </div>
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    onClick={() => void runStewardNow()}
+                    disabled={stewardBusy || steward?.running}
+                    className="flex items-center gap-2 px-4 py-2.5 rounded-lg bg-violet-500/10 border border-violet-500/20 text-sm font-medium text-violet-600 dark:text-violet-400 hover:bg-violet-500/20 hover:border-violet-500/40 transition-all disabled:opacity-50"
+                  >
+                    {stewardBusy ? <ThreeBodyLoader size={14} color="#a78bfa" /> : <Zap className="w-4 h-4" />}
+                    Run Now
+                  </button>
+                  <button
+                    onClick={() => void toggleSteward()}
+                    disabled={stewardBusy || !steward}
+                    className="flex items-center gap-2 px-4 py-2.5 rounded-lg border border-border bg-muted/30 text-sm font-medium text-foreground/80 hover:bg-muted/50 hover:text-foreground transition-all disabled:opacity-50"
+                  >
+                    {steward?.enabled ? 'Pause' : 'Resume'}
+                  </button>
+                </div>
+              </div>
+
+              {/* Cadence strip */}
+              <div className="px-6 py-4 border-t border-border/50 grid grid-cols-2 lg:grid-cols-4 gap-4">
+                <div>
+                  <div className="text-xs text-muted-foreground uppercase tracking-wider font-medium">Last Update</div>
+                  <div className="text-sm font-semibold text-foreground mt-1">{fmtDateTime(steward?.lastRunAt)}</div>
+                </div>
+                <div>
+                  <div className="text-xs text-muted-foreground uppercase tracking-wider font-medium">Next Update</div>
+                  <div className="text-sm font-semibold text-foreground mt-1">
+                    {steward?.enabled ? fmtDateTime(steward?.nextRunAt) : 'paused'}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-xs text-muted-foreground uppercase tracking-wider font-medium">Cadence</div>
+                  <div className="flex items-center gap-1.5 mt-1">
+                    {[12, 24, 48].map((h) => (
+                      <button
+                        key={h}
+                        onClick={() => void setStewardCadence(h)}
+                        disabled={stewardBusy}
+                        className={`px-2 py-0.5 text-xs rounded-md border transition-all disabled:opacity-50 ${
+                          steward?.cadenceHours === h
+                            ? 'bg-violet-500/10 border-violet-500/30 text-violet-600 dark:text-violet-400 font-semibold'
+                            : 'border-border text-muted-foreground hover:text-foreground hover:bg-muted/40'
+                        }`}
+                      >
+                        {h}h
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-xs text-muted-foreground uppercase tracking-wider font-medium">Docs / Run</div>
+                  <div className="text-sm font-semibold text-foreground mt-1">
+                    {steward?.docsPerRun ?? '—'} deepened · {steward?.maxNewDocsPerRun ?? 0} gap-authored
+                  </div>
+                </div>
+              </div>
+
+              {stewardMsg && (
+                <div className="px-6 py-3 border-t border-border/50 text-sm text-violet-600 dark:text-violet-400 bg-violet-500/[0.04]">
+                  {stewardMsg}
+                </div>
+              )}
+            </div>
+
+            {/* Cumulative improvement cards */}
+            <div className="grid grid-cols-2 lg:grid-cols-5 gap-4">
+              <StatCard icon={Zap} label="Total Runs" value={steward?.totalRuns ?? 0} gradient="from-violet-500 to-fuchsia-400" />
+              <StatCard icon={FileText} label="Docs Improved" value={steward?.totalDocsImproved ?? 0} gradient="from-blue-500 to-cyan-400" />
+              <StatCard icon={TrendingUp} label="Words Added" value={(steward?.totalWordsAdded ?? 0).toLocaleString()} gradient="from-emerald-500 to-green-400" />
+              <StatCard icon={Layers} label="Sections Added" value={steward?.totalSectionsAdded ?? 0} gradient="from-orange-500 to-amber-400" />
+              <StatCard icon={Globe} label="Sources Cited" value={(steward?.totalSourcesCited ?? 0).toLocaleString()} gradient="from-purple-500 to-violet-400" />
+            </div>
+
+            {/* Run history */}
+            <div className="rounded-xl bg-card border border-border overflow-hidden">
+              <div className="px-6 py-4 border-b border-border/50 flex items-center justify-between">
+                <div>
+                  <h3 className="text-base font-semibold text-foreground">Auto-Pilot Run History</h3>
+                  <p className="text-sm text-muted-foreground mt-0.5">Every cycle with its real, measured improvements.</p>
+                </div>
+                <button
+                  onClick={() => void loadSteward()}
+                  className="flex items-center gap-2 px-3 py-1.5 rounded-lg border border-border bg-muted/30 text-sm text-foreground/80 hover:bg-muted/50 transition-all"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" />
+                  Refresh
+                </button>
+              </div>
+              <div className="divide-y divide-border/50">
+                {stewardHistory.length === 0 ? (
+                  <div className="px-6 py-12 flex flex-col items-center gap-3 text-center">
+                    <Bot className="w-8 h-8 text-muted-foreground/40" />
+                    <p className="text-sm text-muted-foreground">
+                      No steward cycles recorded yet. The auto-pilot runs on its daily cadence — or trigger one now with “Run Now”.
+                    </p>
+                  </div>
+                ) : (
+                  stewardHistory.map((run) => (
+                    <div key={run.runId ?? run.startedAt} className="px-6 py-4">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-2.5 flex-wrap">
+                          <span
+                            className={`text-[11px] font-bold uppercase tracking-wide px-2 py-0.5 rounded-full border ${
+                              run.blocked
+                                ? 'bg-amber-100 dark:bg-amber-500/10 text-amber-700 dark:text-amber-400 border-amber-300 dark:border-amber-500/30'
+                                : run.ok
+                                  ? 'bg-emerald-100 dark:bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 border-emerald-300 dark:border-emerald-500/30'
+                                  : 'bg-red-100 dark:bg-red-500/10 text-red-700 dark:text-red-400 border-red-300 dark:border-red-500/30'
+                            }`}
+                          >
+                            {run.blocked ? 'Blocked' : run.ok ? 'Improved' : 'Failed'}
+                          </span>
+                          <span className="text-sm font-semibold text-foreground">{fmtDateTime(run.startedAt)}</span>
+                          <span className="text-xs text-muted-foreground">via {run.trigger ?? 'unknown'}</span>
+                        </div>
+                        <div className="flex items-center gap-3 text-xs text-muted-foreground">
+                          <span>{fmtDuration(run.durationMs)}</span>
+                          <span className="font-medium text-foreground/80">
+                            {run.docsRefreshed ?? 0} doc(s) · +{(run.wordsAdded ?? 0).toLocaleString()} words · {run.sourcesCited ?? 0} sources
+                          </span>
+                        </div>
+                      </div>
+                      {(run.docUpdates ?? []).length > 0 && (
+                        <div className="flex flex-wrap gap-1.5 mt-3">
+                          {run.docUpdates!.map((d) => (
+                            <span
+                              key={d.path}
+                              title={`${d.wordsBefore} → ${d.wordsAfter} words · ${d.sourcesCited} sources · ${d.engine}`}
+                              className="inline-flex items-center gap-1.5 text-xs px-2.5 py-1 rounded-full bg-muted/40 border border-border/60 text-foreground/80"
+                            >
+                              {d.mode === 'web-researched' ? <Globe className="w-3 h-3 text-emerald-500" /> : <Sparkles className="w-3 h-3 text-violet-500" />}
+                              {d.path}
+                              <span className="font-semibold text-emerald-600 dark:text-emerald-400">+{d.wordsDelta}</span>
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                      {(run.authored ?? []).length > 0 && (
+                        <div className="flex flex-wrap gap-1.5 mt-2">
+                          {run.authored!.map((a) => (
+                            <span
+                              key={a.path}
+                              title="New gap document authored by the steward"
+                              className="inline-flex items-center gap-1.5 text-xs px-2.5 py-1 rounded-full bg-violet-500/10 border border-violet-500/20 text-violet-600 dark:text-violet-400"
+                            >
+                              <Sparkles className="w-3 h-3" />
+                              NEW: {a.path}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                      {run.error && (
+                        <p className="text-xs text-amber-600 dark:text-amber-400 mt-2">{run.error}</p>
+                      )}
+                    </div>
+                  ))
+                )}
+              </div>
+            </div>
+
+            {/* How it works */}
+            <div className="rounded-xl bg-card border border-border overflow-hidden">
+              <div className="px-6 py-4 border-b border-border/50">
+                <h3 className="text-base font-semibold text-foreground">How the Auto-Pilot Works</h3>
+                <p className="text-sm text-muted-foreground mt-0.5">
+                  Each daily cycle runs the full discipline — real research, real enrichment, measurable improvement.
+                </p>
+              </div>
+              <div className="p-6 grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+                {[
+                  { icon: Compass, title: '1 · Select', desc: 'Scores every document by staleness, grade and priority — the stalest and thinnest get refreshed first.' },
+                  { icon: Globe, title: '2 · Research', desc: 'Queries the live web through the multi-engine search chain for the latest developments on each topic.' },
+                  { icon: Microscope, title: '3 · Deepen', desc: 'Rewrites the Latest Developments section with cited findings and deepens missing dimensions.' },
+                  { icon: TrendingUp, title: '4 · Advance', desc: 'Bumps each document version and stamps last-reviewed dates so freshness metrics reflect reality.' },
+                  { icon: Sparkles, title: '5 · Close Gaps', desc: 'Authors new documents for uncovered baseline dimensions — industries, regions, playbooks.' },
+                  { icon: Database, title: '6 · Reindex', desc: 'Invalidates every retrieval cache (TF-IDF, BM25, semantic) so agents serve the improved content immediately.' },
+                ].map((step) => (
+                  <div key={step.title} className="p-4 rounded-lg border border-border/60 bg-muted/10 hover:bg-muted/20 transition-colors">
+                    <div className="flex items-center gap-2.5 mb-2">
+                      <step.icon className="w-4 h-4 text-violet-500" />
+                      <span className="text-sm font-semibold text-foreground">{step.title}</span>
+                    </div>
+                    <p className="text-xs text-muted-foreground leading-relaxed">{step.desc}</p>
+                  </div>
+                ))}
+              </div>
+            </div>
+          </div>
+        )}
 
         {/* ═══════════════════════════════════════════════════
             BROWSE TAB

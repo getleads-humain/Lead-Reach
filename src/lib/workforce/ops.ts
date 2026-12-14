@@ -41,6 +41,7 @@ import { exaSearch, webRead } from '@/lib/agent-reach-bridge';
 import { checkLLMHealth } from '@/lib/llm';
 import { trainAgentOnce, TRAINING_CURRICULUM } from '@/lib/workforce/training';
 import { executeNextGoalTask } from '@/lib/workforce/goals';
+import { runKnowledgeStewardOnce } from '@/lib/knowledge/steward';
 
 // ── Shared helpers ─────────────────────────────────────────────────────
 
@@ -1229,6 +1230,68 @@ async function jobQualityGate(ctx: JobContext): Promise<JobResult> {
   return { ok: true, summary, details: { tscCount, tscBaseline, lintBaseline, withinGate } };
 }
 
+// ── Job 18: Knowledge steward auto-update cycle (MNEMOSYNE) ───────────
+// The daily knowledge-base self-update engine. The round-robin reaches
+// this job roughly every ~72 min; the engine's internal cadence gate
+// releases the actual deep-update once per cadenceHours (default 24h).
+
+async function jobKnowledgeStewardCycle(ctx: JobContext): Promise<JobResult> {
+  const result = await runKnowledgeStewardOnce({ trigger: 'ops-cycle' });
+
+  if (!result.ran) {
+    // Idle tick — not due yet or auto-pilot paused. Not an error.
+    return { ok: true, summary: `Knowledge steward idle: ${result.reason ?? 'not due'}.` };
+  }
+
+  if (result.ok) {
+    const summary = `Knowledge steward cycle: ${result.docsRefreshed} document(s) deepened (+${result.wordsAdded} words, +${result.sectionsAdded} sections, ${result.sourcesCited} sources cited), ${result.docsAuthored} gap document(s) authored. ${result.gapCandidatesRemaining ?? 0} coverage gap(s) remain. Next update ${result.nextRunAt ?? 'scheduled'}.`;
+
+    await logAgentActivity(ctx.agent.id, {
+      category: 'task',
+      action: 'knowledge_steward_cycle',
+      description: summary,
+      details: JSON.stringify({
+        runId: result.runId,
+        docs: result.docUpdates?.map(d => ({ path: d.path, wordsDelta: d.wordsDelta, sources: d.sourcesCited, mode: d.mode })),
+        authored: result.authored,
+      }),
+    });
+
+    await postChat({
+      agentId: ctx.agent.id,
+      fromSlug: ctx.agent.slug,
+      content: summary,
+      messageType: 'status_update',
+      taskId: ctx.taskId,
+    });
+
+    return {
+      ok: true,
+      summary,
+      details: {
+        runId: result.runId,
+        docsRefreshed: result.docsRefreshed,
+        docsAuthored: result.docsAuthored,
+        wordsAdded: result.wordsAdded,
+        sectionsAdded: result.sectionsAdded,
+        sourcesCited: result.sourcesCited,
+        nextRunAt: result.nextRunAt,
+      },
+    };
+  }
+
+  if (result.blocked) {
+    // Search providers AND the LLM were unavailable — external dependency.
+    return {
+      ok: false,
+      blocked: true,
+      summary: `Knowledge steward blocked by external dependencies: ${result.error ?? 'search + LLM unavailable'} — will retry next cycle.`,
+    };
+  }
+
+  return { ok: false, summary: `Knowledge steward cycle failed: ${result.error ?? 'unknown error'}` };
+}
+
 // ── Registry ───────────────────────────────────────────────────────────
 
 const JOB_REGISTRY: JobDef[] = [
@@ -1249,6 +1312,7 @@ const JOB_REGISTRY: JobDef[] = [
   { id: 'compliance.retention_audit', label: 'Data-retention audit', agentSlug: 'compliance-legal', taskType: 'monitoring', verb: 'auditing data retention', run: jobRetentionAudit },
   { id: 'tech.architecture_review', label: 'Database architecture review', agentSlug: 'core-architect', taskType: 'monitoring', verb: 'reviewing database architecture health', run: jobArchitectureReview },
   { id: 'eng.quality_gate', label: 'Engineering quality gate', agentSlug: 'feature-developer', taskType: 'code_review', verb: 'running the TypeScript quality gate', run: jobQualityGate },
+  { id: 'knowledge.steward_cycle', label: 'Knowledge steward auto-update', agentSlug: 'knowledge-steward', taskType: 'maintenance', verb: 'auto-updating the knowledge base', run: jobKnowledgeStewardCycle },
 ];
 
 export function getJobRegistry() {
