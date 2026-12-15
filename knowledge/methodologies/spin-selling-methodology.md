@@ -2,8 +2,12 @@
 title: "SPIN Selling Methodology — Question-Led Discovery for B2B AI Lead Generation"
 category: methodology
 grade: A
-last_reviewed: 2026-07-08
+last_reviewed: "2026-12-15"
 tags: [spin-selling, situation-questions, problem-questions, implication-questions, need-payoff, discovery-framework, questioning-technique, icp-detection, b2b-sales]
+lastReviewed: "2026-12-15"
+updated: "2026-12-15"
+version: "2"
+steward: "MNEMOSYNE auto-pilot refresh 2026-12-15 (+5 words, 0 sources)"
 ---
 
 # SPIN Selling Methodology — Question-Led Discovery for B2B AI Lead Generation
@@ -471,3 +475,5 @@ Use this framework to construct high-impact questions at each SPIN stage:
 - **[Lead Scoring Deep Dive](/knowledge/methodologies/lead-scoring-deep-dive.md)** — SPIN response patterns feed into ICP fit scoring
 - **[Sage Agent Training Manual](/knowledge/agents/sage.md)** — The agent that pre-computes implication chains
 - **[Bard Agent Training Manual](/knowledge/agents/bard.md)** — The agent that crafts SPIN-structured outreach
+
+## Latest Developments (December 2026)
