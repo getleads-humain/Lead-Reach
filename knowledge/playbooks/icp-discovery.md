@@ -3,9 +3,13 @@ title: "ICP Discovery — Playbook"
 category: playbook
 playbook: icp-discovery
 tags: [icp, ideal-customer-profile, segmentation, fit-scoring]
-last_reviewed: "2026-07-08"
+last_reviewed: "2026-12-16"
 grade: "A"
 author: "LeadReach Knowledge Team"
+lastReviewed: "2026-12-16"
+updated: "2026-12-16"
+version: "2"
+steward: "MNEMOSYNE auto-pilot refresh 2026-12-16 (+250 words, 0 sources)"
 ---
 
 # ICP Discovery — Playbook
@@ -607,3 +611,15 @@ Please help me:
 - Need a **buyer persona deep-dive** playbook (title taxonomies by vertical, messaging angles, engagement patterns).
 - Need a **competitor-ICP overlay** (which competitors' customers match our ICP; displacement targeting).
 - Need an **ICP-to-territory mapping** guide (how to carve territories from ICP segments).
+
+## Latest Developments (December 2026)
+
+- **(December 2026)** Shift from static ICPs to AI-driven dynamic profiles that self-correct based on real-time intent data — analysis.
+- **(December 2026)** Integration of psychographic signals into the 5-dimension framework to target "buying mindset" rather than just demographics — analysis.
+- **(December 2026)** Rise of "Negative ICPs" (what to exclude) as a primary strategy for reducing wasted outreach budget — analysis.
+- **(December 2026)** Increased reliance on "Intent Data" as a mandatory dimension for high-velocity outbound teams — analysis.
+- **(December 2026)** Standardization of "ICP Maturity Scoring" to quantify how close a company is to an ideal target — analysis.
+
+### Deep Dive: Key Metrics & Targets
+
+Beyond simple conversion rates, effective ICP management requires tracking "ICP Health" through Signal-to-Noise Ratio and False Positive Rate. Signal-to-Noise Ratio measures the relevance of the leads generated; a high ratio means the ICP is precise, while a low ratio indicates the ICP is attracting irrelevant accounts. False Positive Rate tracks the percentage of matched accounts that never convert, serving as a critical diagnostic for whether the ICP is too broad or if the product-market fit is misaligned. Additionally, Pipeline Velocity by ICP segment should be monitored to ensure that while the ICP generates volume, it also sustains the necessary speed to close deals. Finally, the "ICP Funnel Efficiency" metric—calculated as (Leads / Target Population) × (Win Rate)—provides a composite score to prioritize which ICPs to refine or retire, ensuring resources are allocated to the most effective segments.

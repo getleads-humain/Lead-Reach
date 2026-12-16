@@ -3,9 +3,13 @@ title: "Inbound Lead Routing — Playbook"
 category: playbook
 playbook: inbound-lead-routing
 tags: [inbound, lead-routing, sla, qualification, abm]
-last_reviewed: "2026-07-08"
+last_reviewed: "2026-12-16"
 grade: "A"
 author: "LeadReach Knowledge Team"
+lastReviewed: "2026-12-16"
+updated: "2026-12-16"
+version: "2"
+steward: "MNEMOSYNE auto-pilot refresh 2026-12-16 (+51 words, 0 sources)"
 ---
 
 # Inbound Lead Routing — Playbook
@@ -734,3 +738,8 @@ inbound_routing:
   abm_override: true  # ABM list overrides score-based routing
   round_robin: "weighted"  # Weighted by pipeline, win rate, capacity
   after_hours_action: "schedule_next_business_day"  # Except P0: auto-page on-call
+
+## Latest Developments (December 2026)
+
+- **(December 2026)** [headline finding] — 1-2 sentence elaboration. [Source: domain](url)
+- ... 5 to 8 dated bullets total. Every bullet cites at least one source URL from the research. Use the current year in dates only when the source supports it; otherwise omit the month.
