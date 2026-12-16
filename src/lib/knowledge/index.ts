@@ -170,7 +170,9 @@ function parseFrontmatter(content: string): { frontmatter: Record<string, unknow
   const body = content.slice(endIdx + 4).trim();
   // Minimal YAML parsing (key: value)
   const frontmatter: Record<string, unknown> = {};
-  for (const line of yamlBlock.split('\n')) {
+  const yamlLines = yamlBlock.split('\n');
+  for (let i = 0; i < yamlLines.length; i++) {
+    const line = yamlLines[i];
     const colonIdx = line.indexOf(':');
     if (colonIdx === -1) continue;
     const key = line.slice(0, colonIdx).trim();
@@ -178,6 +180,20 @@ function parseFrontmatter(content: string): { frontmatter: Record<string, unknow
     // Handle quoted strings
     if (typeof value === 'string' && value.startsWith('"') && value.endsWith('"')) {
       value = value.slice(1, -1);
+    }
+    // Handle block lists (key:\n  - a\n  - b) — collect indented dash items
+    if (value === '') {
+      const items: string[] = [];
+      let j = i + 1;
+      while (j < yamlLines.length && /^\s*-\s+/.test(yamlLines[j])) {
+        items.push(yamlLines[j].replace(/^\s*-\s+/, '').trim().replace(/^["']|["']$/g, ''));
+        j++;
+      }
+      if (items.length > 0) {
+        frontmatter[key] = items;
+        i = j - 1;
+        continue;
+      }
     }
     // Handle arrays [a, b, c]
     if (typeof value === 'string' && value.startsWith('[') && value.endsWith(']')) {
@@ -239,19 +255,29 @@ function parseJsonlFile(absPath: string, relPath: string): KnowledgeChunk[] {
   const category: KnowledgeChunk['category'] = 'training-data';
   const title = path.basename(relPath, '.jsonl');
 
-  return lines.map((line, idx) => {
-    const parsed = JSON.parse(line);
+  const chunks: KnowledgeChunk[] = [];
+  for (let idx = 0; idx < lines.length; idx++) {
+    // Defensive per-line parsing: a stray header or malformed line must never
+    // invalidate the rest of a training corpus file.
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(lines[idx]);
+    } catch {
+      console.warn(`[knowledge] Skipping non-JSON line ${idx + 1} in ${relPath}`);
+      continue;
+    }
     const contentStr = JSON.stringify(parsed, null, 2);
-    return {
+    chunks.push({
       id: `${relPath}#${idx}`,
       filePath: relPath,
       category,
       title,
-      section: `Example ${idx + 1}`,
+      section: `Example ${chunks.length + 1}`,
       content: contentStr,
       tokens: tokenize(contentStr),
-    } as KnowledgeChunk;
-  });
+    } as KnowledgeChunk);
+  }
+  return chunks;
 }
 
 function deriveCategory(relPath: string): KnowledgeChunk['category'] {

@@ -3,7 +3,7 @@ title: "Slack & Microsoft Teams Integration"
 category: integration
 grade: A
 last_reviewed: "2026-12-15"
-tags: [slack, teams, notifications, alerts, messaging, real-time]
+tags: [slack, teams, notifications, alerts, messaging, real-time, "Slack/Teams"]
 lastReviewed: "2026-12-15"
 updated: "2026-12-15"
 version: "2"

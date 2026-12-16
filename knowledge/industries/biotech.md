@@ -2,7 +2,7 @@
 title: "Biotech & Life Sciences Technology — B2B Lead Intelligence Guide"
 slug: industry-biotech
 category: industries
-tags: [biotech, life-sciences, drug-discovery, clinical-trials, genomics, bioinformatics, precision-medicine, r-and-d, fda, pharma-biotech]
+tags: [biotech, life-sciences, drug-discovery, clinical-trials, genomics, bioinformatics, precision-medicine, r-and-d, fda, pharma-biotech, "Biotech & Life Sciences"]
 agents: [atlas, scout, forge, sage, judge, bard]
 industries: [biotech, life-sciences, drug-discovery, clinical-trials, genomics, bioinformatics, precision-medicine, computational-biology, cdr, regulatory-science]
 intent_types: [research_company, build_icp, compose_outreach]

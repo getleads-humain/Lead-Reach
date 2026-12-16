@@ -2,7 +2,7 @@
 title: "MNEMOSYNE — Knowledge Base Steward Agent (Auto-Pilot Curator)"
 slug: agent-mnemosyne-steward
 category: agents
-tags: [mnemosyne, knowledge-steward, auto-pilot, curation, freshness, gap-closure]
+tags: [mnemosyne, knowledge-steward, auto-pilot, curation, freshness, gap-closure, MNEMOSYNE]
 agents: []
 intent_types: []
 priority: 80

@@ -2,7 +2,7 @@
 title: "Taiwan — B2B Lead Intelligence & Compliance Guide"
 slug: region-taiwan
 category: region
-tags: [taiwan, tw, pdpa, b2b, asia-pacific, semiconductor, data-protection, hsinchu]
+tags: [taiwan, tw, pdpa, b2b, asia-pacific, semiconductor, data-protection, hsinchu, APAC]
 agents: [atlas, scout, forge, sage, judge, bard]
 regions: [taiwan, tw, asia-pacific]
 intent_types: [research_company, build_icp, compose_outreach, find_suppliers]

@@ -2,7 +2,7 @@
 title: "Hospitality & Travel Industry — Prospecting Guide, Signals, and Buyer Personas"
 slug: industry-hospitality-travel
 category: industries
-tags: [hospitality, travel, hotels, restaurants, otas, tourism, food-service]
+tags: [hospitality, travel, hotels, restaurants, otas, tourism, food-service, "Hospitality & Travel"]
 agents: [atlas, scout, forge, sage, judge, bard]
 industries: [hospitality, travel, hotels, restaurants, otas, tourism, food-service]
 intent_types: [research_company, build_icp, compose_outreach]

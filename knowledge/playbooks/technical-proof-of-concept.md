@@ -2,7 +2,7 @@
 title: "Technical Proof of Concept — Playbook"
 category: playbook
 playbook: technical-proof-of-concept
-tags: [POC, proof-of-concept, pilot, technical-validation, evaluation, success-criteria]
+tags: [POC, proof-of-concept, pilot, technical-validation, evaluation, success-criteria, Deal Execution]
 last_reviewed: "2026-12-14"
 grade: "A"
 author: "LeadReach Knowledge Team"

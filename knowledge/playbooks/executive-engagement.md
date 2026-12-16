@@ -3,7 +3,7 @@ title: "Executive Engagement Playbook"
 category: playbook
 grade: A
 last_reviewed: "2026-12-15"
-tags: [executive, c-suite, abm, strategic, enterprise]
+tags: [executive, c-suite, abm, strategic, enterprise, Deal Execution]
 lastReviewed: "2026-12-15"
 updated: "2026-12-15"
 version: "2"

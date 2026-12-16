@@ -2,7 +2,7 @@
 title: "Colombia — B2B Lead Intelligence & Compliance Guide"
 slug: region-colombia
 category: region
-tags: [colombia, co, ley-1581, b2b, south-america, latin-america, nit, data-protection]
+tags: [colombia, co, ley-1581, b2b, south-america, latin-america, nit, data-protection, LATAM]
 agents: [atlas, scout, forge, sage, judge, bard]
 regions: [colombia, co, south-america, latin-america]
 intent_types: [research_company, build_icp, compose_outreach, find_suppliers]

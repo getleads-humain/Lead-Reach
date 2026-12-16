@@ -3,19 +3,7 @@ title: "Calendar & Booking Integration — Calendly, Chili Piper & Meeting Sched
 category: integration
 grade: A
 last_reviewed: "2026-12-14"
-tags:
-  - calendar
-  - calendly
-  - chili-piper
-  - booking
-  - scheduling
-  - meetings
-  - forge
-  - flow
-  - echo
-  - integration
-  - oauth2
-  - webhook
+tags: [calendar, calendly, chili-piper, booking, scheduling, meetings, forge, flow, echo, integration, oauth2, webhook]
 lastReviewed: "2026-12-14"
 updated: "2026-12-14"
 version: "2"

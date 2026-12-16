@@ -3,7 +3,7 @@ title: "Onboarding Quickstart — Getting Started with LeadReach in 30/60/90 Day
 category: product
 grade: A
 last_reviewed: "2026-12-14"
-tags: [onboarding, quickstart, setup, campaign, icp, integration, deployment, success-metrics, 30-60-90]
+tags: [onboarding, quickstart, setup, campaign, icp, integration, deployment, success-metrics, 30-60-90, Platform]
 lastReviewed: "2026-12-14"
 updated: "2026-12-14"
 version: "2"

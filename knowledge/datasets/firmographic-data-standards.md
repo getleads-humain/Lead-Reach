@@ -4,7 +4,7 @@ category: dataset
 dataset_type: firmographic
 grade: B
 last_reviewed: "2026-12-14"
-tags: [dataset, firmographic, data-standards, taxonomy]
+tags: [dataset, firmographic, data-standards, taxonomy, Firmographics]
 lastReviewed: "2026-12-14"
 updated: "2026-12-14"
 version: "2"

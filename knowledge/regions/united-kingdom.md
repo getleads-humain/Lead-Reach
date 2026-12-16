@@ -2,7 +2,7 @@
 title: "United Kingdom — B2B Lead Intelligence & Compliance Guide"
 slug: region-united-kingdom
 category: region
-tags: [uk, united-kingdom, gdpr, ico, pecr, post-brexit, britain, england]
+tags: [uk, united-kingdom, gdpr, ico, pecr, post-brexit, britain, england, "Europe & GDPR"]
 agents: [atlas, scout, forge, sage, judge, bard]
 regions: [uk, gb, united-kingdom, britain, england, scotland, wales, northern-ireland]
 intent_types: [research_company, build_icp, compose_outreach, find_suppliers]

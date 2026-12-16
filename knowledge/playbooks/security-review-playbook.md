@@ -2,7 +2,7 @@
 title: "Security Review Playbook — Playbook"
 category: playbook
 playbook: security-review-playbook
-tags: [security, compliance, SOC2, GDPR, procurement, IT-review, vendor-assessment]
+tags: [security, compliance, SOC2, GDPR, procurement, IT-review, vendor-assessment, Deal Execution]
 last_reviewed: "2026-12-14"
 grade: "A"
 author: "LeadReach Knowledge Team"

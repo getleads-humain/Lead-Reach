@@ -3,7 +3,7 @@ title: "Conversational Intelligence"
 category: domain
 grade: A
 last_reviewed: "2026-12-14"
-tags: [conversation, nlp, dialogue, discovery, communication]
+tags: [conversation, nlp, dialogue, discovery, communication, Outreach]
 lastReviewed: "2026-12-14"
 updated: "2026-12-14"
 version: "2"

@@ -3,7 +3,7 @@ title: "Apollo & ZoomInfo Integration"
 category: integration
 grade: A
 last_reviewed: "2026-12-16"
-tags: [apollo, zoominfo, data-provider, enrichment, contact-data, intent]
+tags: [apollo, zoominfo, data-provider, enrichment, contact-data, intent, Data Providers]
 lastReviewed: "2026-12-16"
 updated: "2026-12-16"
 version: "2"

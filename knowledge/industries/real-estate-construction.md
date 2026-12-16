@@ -2,7 +2,7 @@
 title: "Real Estate & Construction — Prospecting Guide, Signals, and Buyer Personas"
 slug: industry-real-estate-construction
 category: industries
-tags: [real-estate, construction, prop-tech, con-tech, brokers, developers, AEC]
+tags: [real-estate, construction, prop-tech, con-tech, brokers, developers, AEC, "Construction & Real Estate"]
 agents: [atlas, scout, forge, sage, judge, bard]
 industries: [real-estate, construction, prop-tech, con-tech]
 intent_types: [research_company, build_icp, compose_outreach]

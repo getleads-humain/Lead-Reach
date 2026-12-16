@@ -3,7 +3,7 @@ title: "Prospecting & Research Methodology — Systematic Lead Discovery for B2B
 category: methodology
 grade: A
 last_reviewed: "2026-12-14"
-tags: [prospecting, research, lead-discovery, outbound, ICP, signal-detection, scout, atlas, multi-channel]
+tags: [prospecting, research, lead-discovery, outbound, ICP, signal-detection, scout, atlas, multi-channel, "Prospecting & Research"]
 lastReviewed: "2026-12-14"
 updated: "2026-12-14"
 version: "2"

@@ -2,7 +2,7 @@
 title: "Pipeline Management — Methodology, Stage Design & Forecasting"
 last_reviewed: "2026-12-14"
 grade: A
-tags: [domain, pipeline, forecasting, stages, deal-management, atlas, sage]
+tags: [domain, pipeline, forecasting, stages, deal-management, atlas, sage, Pipeline Mgmt]
 lastReviewed: "2026-12-14"
 updated: "2026-12-14"
 version: "2"

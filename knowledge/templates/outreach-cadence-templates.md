@@ -4,7 +4,7 @@ slug: templates-outreach-cadence
 category: template
 grade: A
 last_reviewed: "2026-12-14"
-tags: [cadence, multi-channel, timing, frequency, channel-sequencing, persona-based, industry-specific, kpis]
+tags: [cadence, multi-channel, timing, frequency, channel-sequencing, persona-based, industry-specific, kpis, Cadences]
 agents: [flow, forge, echo, atlas]
 intent_types: [build_sequence, compose_outreach, score_lead]
 priority: 95

@@ -2,7 +2,7 @@
 title: "Australia — B2B Lead Intelligence & Compliance Guide"
 slug: region-australia
 category: region
-tags: [australia, au, oceania, asic, privacy-act, b2b]
+tags: [australia, au, oceania, asic, privacy-act, b2b, APAC]
 agents: [atlas, scout, forge, sage, judge, bard]
 regions: [australia, au, oceania, apac]
 intent_types: [research_company, build_icp, compose_outreach, find_suppliers]

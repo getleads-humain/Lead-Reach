@@ -3,7 +3,7 @@ title: "Forecasting Accuracy Methodology — Predictable Revenue Prediction for 
 category: methodology
 grade: A
 last_reviewed: "2026-12-14"
-tags: [forecasting, pipeline, revenue-prediction, accuracy, commit-analysis, weighted-pipeline, MEDDIC, deal-inspection, CRM]
+tags: [forecasting, pipeline, revenue-prediction, accuracy, commit-analysis, weighted-pipeline, MEDDIC, deal-inspection, CRM, Forecasting]
 lastReviewed: "2026-12-14"
 updated: "2026-12-14"
 version: "2"

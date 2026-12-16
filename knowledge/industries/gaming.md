@@ -2,7 +2,7 @@
 title: "Gaming & Interactive Entertainment — B2B Lead Intelligence Guide"
 slug: industry-gaming
 category: industries
-tags: [gaming, interactive-entertainment, game-development, esports, game-engine, live-ops, game-analytics, console, pc-gaming, mobile-gaming]
+tags: [gaming, interactive-entertainment, game-development, esports, game-engine, live-ops, game-analytics, console, pc-gaming, mobile-gaming, "Gaming & Media"]
 agents: [atlas, scout, forge, sage, judge, bard]
 industries: [gaming, interactive-entertainment, game-development, esports, game-engine, live-ops, game-analytics, console-gaming, mobile-gaming, vr-ar-gaming]
 intent_types: [research_company, build_icp, compose_outreach]

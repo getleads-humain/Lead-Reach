@@ -2,7 +2,7 @@
 title: "Sales-Assisted Conversion — Playbook"
 category: playbook
 playbook: sales-assisted-conversion
-tags: [conversion, sales-assist, hybrid, PLG-to-sales, demo, closing]
+tags: [conversion, sales-assist, hybrid, PLG-to-sales, demo, closing, Inbound]
 last_reviewed: "2026-12-14"
 grade: "A"
 author: "LeadReach Knowledge Team"

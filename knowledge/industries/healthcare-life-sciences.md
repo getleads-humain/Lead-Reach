@@ -2,7 +2,7 @@
 title: "Healthcare & Life Sciences — Prospecting Guide, Signals, and Buyer Personas"
 slug: industry-healthcare-life-sciences
 category: industries
-tags: [healthcare, pharma, biotech, medical-devices, hospitals, hipaa, life-sciences]
+tags: [healthcare, pharma, biotech, medical-devices, hospitals, hipaa, life-sciences, Healthtech, "Biotech & Life Sciences"]
 agents: [atlas, scout, forge, sage, judge, bard]
 industries: [healthcare, pharma, biotech, medical-devices, hospitals, life-sciences]
 intent_types: [research_company, build_icp, compose_outreach]

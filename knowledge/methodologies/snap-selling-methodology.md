@@ -3,7 +3,7 @@ title: "SNAP Selling Methodology"
 category: methodology
 grade: A
 last_reviewed: "2026-12-15"
-tags: [snap-selling, simple, invaluable, align, priorities]
+tags: [snap-selling, simple, invaluable, align, priorities, SNAP Selling]
 lastReviewed: "2026-12-15"
 updated: "2026-12-15"
 version: "2"

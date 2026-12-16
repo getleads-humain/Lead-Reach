@@ -4,7 +4,7 @@ slug: templates-email-sequence
 category: template
 grade: A
 last_reviewed: "2026-12-14"
-tags: [email, sequences, cold-outreach, follow-up, personalization, templates, ab-testing, industry-variants]
+tags: [email, sequences, cold-outreach, follow-up, personalization, templates, ab-testing, industry-variants, Email Sequences]
 agents: [forge, bard, echo, flow]
 intent_types: [compose_outreach, build_sequence, re_engage]
 priority: 95

@@ -3,7 +3,7 @@ title: "Buyer Persona Development"
 category: domain
 grade: A
 last_reviewed: "2026-12-14"
-tags: [buyer-persona, icp, persona-development, targeting]
+tags: [buyer-persona, icp, persona-development, targeting, ICP Design]
 lastReviewed: "2026-12-14"
 updated: "2026-12-14"
 version: "2"

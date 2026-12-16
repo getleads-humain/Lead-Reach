@@ -3,17 +3,7 @@ title: "CRM Integration Guide — Salesforce, HubSpot & Custom CRM Connections"
 category: integration
 grade: A
 last_reviewed: "2026-12-14"
-tags:
-  - crm
-  - salesforce
-  - hubspot
-  - integration
-  - oauth2
-  - sync
-  - bidirectional
-  - atlas
-  - sage
-  - echo
+tags: [crm, salesforce, hubspot, integration, oauth2, sync, bidirectional, atlas, sage, echo]
 lastReviewed: "2026-12-14"
 updated: "2026-12-14"
 version: "2"

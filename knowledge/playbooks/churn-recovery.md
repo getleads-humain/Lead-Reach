@@ -2,7 +2,7 @@
 title: "Churn Recovery — Playbook"
 category: playbook
 playbook: churn-recovery
-tags: [churn, retention, win-back, customer-success, at-risk]
+tags: [churn, retention, win-back, customer-success, at-risk, Renewal]
 last_reviewed: "2026-12-16"
 grade: "A"
 author: "LeadReach Knowledge Team"

@@ -3,7 +3,7 @@ title: "Email Deliverability"
 category: domain
 grade: A
 last_reviewed: "2026-12-15"
-tags: [email-deliverability, dns, spf, dkim, dmarc, inbox-placement]
+tags: [email-deliverability, dns, spf, dkim, dmarc, inbox-placement, Outreach]
 lastReviewed: "2026-12-15"
 updated: "2026-12-15"
 version: "2"

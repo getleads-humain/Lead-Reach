@@ -3,7 +3,7 @@ title: "AI Agent Orchestration"
 category: product
 grade: A
 last_reviewed: "2026-12-16"
-tags: [ai, agents, orchestration, pipeline, workflow, automation]
+tags: [ai, agents, orchestration, pipeline, workflow, automation, Agent Pipeline]
 lastReviewed: "2026-12-16"
 updated: "2026-12-16"
 version: "2"

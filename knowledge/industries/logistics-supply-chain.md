@@ -2,7 +2,7 @@
 title: "Logistics & Supply Chain Industry — Prospecting Guide, Signals, and Buyer Personas"
 slug: industry-logistics-supply-chain
 category: industries
-tags: [logistics, supply-chain, freight, shipping, warehousing, 3pl, 4pl, last-mile]
+tags: [logistics, supply-chain, freight, shipping, warehousing, 3pl, 4pl, last-mile, "Logistics & Supply Chain"]
 agents: [atlas, scout, forge, sage, judge, bard]
 industries: [logistics, supply-chain, freight, shipping, warehousing, 3pl, 4pl]
 intent_types: [research_company, build_icp, compose_outreach]

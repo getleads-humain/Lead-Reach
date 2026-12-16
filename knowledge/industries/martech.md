@@ -2,7 +2,7 @@
 title: "MarTech & Marketing Technology — B2B Lead Intelligence Guide"
 slug: industry-martech
 category: industries
-tags: [martech, marketing-technology, cdp, marketing-automation, crm, abm, content-management, email-marketing, personalization, analytics, adtech]
+tags: [martech, marketing-technology, cdp, marketing-automation, crm, abm, content-management, email-marketing, personalization, analytics, adtech, MarTech]
 agents: [atlas, scout, forge, sage, judge, bard]
 industries: [martech, marketing-technology, marketing-automation, cdp, abm, content-marketing, email-marketing, personalization, marketing-analytics, adtech]
 intent_types: [research_company, build_icp, compose_outreach]

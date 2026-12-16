@@ -3,7 +3,7 @@ title: "Ecommerce DTC Growth: Scaling a Direct-to-Consumer Brand's B2B Supply Ch
 category: case-study
 grade: A
 last_reviewed: "2026-12-14"
-tags: [ecommerce, dtc, supply-chain, multi-channel-discovery, supplier-prospecting, geographic-search, wholesale, partnership]
+tags: [ecommerce, dtc, supply-chain, multi-channel-discovery, supplier-prospecting, geographic-search, wholesale, partnership, E-commerce]
 lastReviewed: "2026-12-14"
 updated: "2026-12-14"
 version: "2"

@@ -2,7 +2,7 @@
 title: "Indonesia — B2B Lead Intelligence & Compliance Guide"
 slug: region-indonesia
 category: region
-tags: [indonesia, id, pdpd, b2b, southeast-asia, asean, data-protection, nib]
+tags: [indonesia, id, pdpd, b2b, southeast-asia, asean, data-protection, nib, APAC]
 agents: [atlas, scout, forge, sage, judge, bard]
 regions: [indonesia, id, southeast-asia, asean]
 intent_types: [research_company, build_icp, compose_outreach, find_suppliers]

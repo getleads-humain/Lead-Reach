@@ -33,6 +33,7 @@ import { db } from '@/lib/db';
 import { callLLM } from '@/lib/llm';
 import { searchWeb } from '@/lib/direct-search';
 import { getKnowledgeIndex } from '@/lib/knowledge/index';
+import { SUBCATEGORY_MANIFEST, CATEGORY_DIRS, fileMatchesSubCategory } from '@/lib/knowledge/subcategories';
 import { clearKnowledgeCache } from '@/lib/knowledge/loader';
 import { clearSemanticIndex } from '@/lib/knowledge/semantic';
 import { KB_BASELINE_CATALOG } from '@/lib/knowledge/gap-report';
@@ -395,6 +396,9 @@ function buildCandidates(): Candidate[] {
   const out: Candidate[] = [];
 
   for (const f of files) {
+    // The steward curates markdown documents ONLY — raw data files (.jsonl
+    // training records, etc.) must never be enriched or rewritten.
+    if (!f.path.endsWith('.md')) continue;
     // Auto-generated reports are not knowledge to deepen.
     if (f.path.startsWith('gap-reports/')) continue;
     // The steward's own self-description doc is maintained by hand.
@@ -704,6 +708,96 @@ ${researchBlock}`,
   return { path: relPath, title };
 }
 
+// ── Sub-category gap scanning: every sub-category stays populated ──────
+
+interface SubcategoryGap {
+  category: string;
+  sub: string;
+  dir: string;
+  slug: string;
+}
+
+function findSubcategoryGaps(): SubcategoryGap[] {
+  const index = getKnowledgeIndex();
+  const files = index.listFiles();
+  const out: SubcategoryGap[] = [];
+  for (const [category, subs] of Object.entries(SUBCATEGORY_MANIFEST)) {
+    const dir = CATEGORY_DIRS[category];
+    if (!dir) continue;
+    const catFiles = files.filter(f => f.category === category);
+    for (const sub of subs) {
+      const matched = catFiles.some(f => fileMatchesSubCategory(sub, { tags: f.tags, title: f.title, path: f.path }));
+      if (!matched) {
+        const slug = sub.toLowerCase().replace(/&/g, 'and').replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
+        out.push({ category, sub, dir, slug });
+      }
+    }
+  }
+  return out;
+}
+
+async function authorSubcategoryDoc(gap: SubcategoryGap): Promise<{ path: string; title: string } | { error: string; blocked?: boolean }> {
+  const label = gap.sub;
+  const topic = `${label} — ${gap.category === 'region' ? 'B2B prospecting regional guide' : gap.category === 'playbook' ? 'sales playbook' : gap.category === 'industry' ? 'B2B lead intelligence industry guide' : 'B2B prospecting knowledge guide'}`;
+
+  const research = await researchDocument(`${label} (${gap.category})`, gap.category);
+  const researchBlock = research && research.sources.length > 0
+    ? research.sources.map(s => `- TITLE: ${s.title}\n  URL: ${s.url}\n  SNIPPET: ${s.snippet}`).join('\n')
+    : 'NO LIVE RESEARCH — rely on your own expertise, framed as analysis (no citations).';
+
+  const dimensions = STANDARD_DIMENSIONS[gap.category] ?? DEFAULT_DIMENSIONS;
+
+  const llm = await callLLM({
+    systemPrompt: `You are MNEMOSYNE, Knowledge Base Steward for LeadReach (a B2B lead-intelligence platform). Author ONE new knowledge-base document filling an EMPTY sub-category of the corpus so the sub-category is fully covered. The document must be comprehensive, practical, and immediately usable by the 8-agent prospecting pipeline. Write 900-1600 words of genuinely deep, specific, professional B2B content — no filler, no generic advice. Cite the provided research sources inline where used. Respond with ONLY the markdown document body starting with "# <Title>" — no YAML frontmatter, no commentary.`,
+    userMessage: `Author the document: "${topic}"
+Sub-category: ${gap.sub} | Category: ${gap.category}
+
+Required sections (in order):
+${dimensions.map(d => `- ## ${d}`).join('\n')}
+
+FRESH LIVE-WEB RESEARCH (the only citable sources):
+${researchBlock}`,
+    temperature: 0.4,
+    maxTokens: 6144,
+    thinkingBudget: 'standard',
+  });
+  if (!llm || llm.trim().length < 600) {
+    return { error: 'subcategory authoring LLM output too short or unavailable', blocked: true };
+  }
+
+  const bodyMarkdown = llm.trim().replace(/^```(?:markdown|md)?\s*\n?/, '').replace(/\n?```$/, '');
+  const titleMatch = bodyMarkdown.match(/^#\s+(.+)$/m);
+  const title = titleMatch ? titleMatch[1].trim() : label;
+
+  const today = todayISO();
+  const tagList = [gap.slug.split('-').slice(0, 4).join(' '), gap.sub, 'steward-authored']
+    .map(t => /[&/]/.test(t) ? `"${t}"` : t);
+  const fmLines = [
+    `title: "${title.replace(/"/g, "'")}"`,
+    `slug: ${gap.slug}`,
+    `category: ${CATEGORY_DIRS[gap.category]}`,
+    `tags: [${tagList.join(', ')}]`,
+    `agents: [atlas, scout, forge, sage, judge, bard]`,
+    `priority: 60`,
+    `version: 1`,
+    `last_reviewed: "${today}"`,
+    `lastReviewed: "${today}"`,
+    `updated: ${today}`,
+    `author: MNEMOSYNE Knowledge Steward`,
+    `summary: "${title} — auto-authored by the knowledge steward to fill the empty '${gap.sub}' sub-category."`,
+  ];
+
+  let relPath = `${gap.dir}/${gap.slug}.md`;
+  // Never overwrite an existing file — a non-matching file may already own
+  // the canonical path (e.g. agents/mnemosyne.md); author alongside it.
+  if (fs.existsSync(path.join(KNOWLEDGE_DIR, relPath))) {
+    relPath = `${gap.dir}/${gap.slug}-guide.md`;
+  }
+  const abs = path.join(KNOWLEDGE_DIR, relPath);
+  fs.writeFileSync(abs, serializeDoc(fmLines, bodyMarkdown));
+  return { path: relPath, title };
+}
+
 // ── The auto-pilot cycle ────────────────────────────────────────────────
 
 let runInFlight = false;
@@ -762,12 +856,21 @@ export async function runKnowledgeStewardOnce(
       docUpdates.push(result);
     }
 
-    // 4. Close coverage gaps with newly authored documents.
-    const gaps = findGapCandidates();
+    // 4. Close coverage gaps with newly authored documents — both baseline
+    //    catalog gaps and EMPTY sub-categories (self-healing taxonomy).
+    const gaps: Array<
+      | { kind: 'baseline'; gap: { slug: string; dir: string; category: string } }
+      | { kind: 'subcategory'; gap: SubcategoryGap }
+    > = [
+      ...findGapCandidates().map(g => ({ kind: 'baseline' as const, gap: g })),
+      ...findSubcategoryGaps().map(g => ({ kind: 'subcategory' as const, gap: g })),
+    ];
     const maxNew = opts.maxNewDocs ?? state.maxNewDocsPerRun;
     if (maxNew > 0 && docUpdates.length > 0) {
-      for (const gap of gaps.slice(0, maxNew)) {
-        const result = await authorGapDoc(gap);
+      for (const { kind, gap } of gaps.slice(0, maxNew)) {
+        const result = kind === 'subcategory'
+          ? await authorSubcategoryDoc(gap)
+          : await authorGapDoc(gap);
         if ('error' in result) {
           if (result.blocked) blockedCount++;
           if (!firstError) firstError = result.error;

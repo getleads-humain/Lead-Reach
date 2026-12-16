@@ -2,7 +2,7 @@
 title: "Construction — B2B Lead Intelligence Guide"
 slug: industry-construction
 category: industries
-tags: [construction, building, infrastructure, epc, general-contractor, subcontractor, construction-tech, bim]
+tags: [construction, building, infrastructure, epc, general-contractor, subcontractor, construction-tech, bim, "Construction & Real Estate"]
 agents: [atlas, scout, forge, sage, judge, bard]
 industries: [construction, building-construction, infrastructure, epc, general-contractor, construction-technology, bim, specialty-contractor]
 intent_types: [research_company, build_icp, compose_outreach]

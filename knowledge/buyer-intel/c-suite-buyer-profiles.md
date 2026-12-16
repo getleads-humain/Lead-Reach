@@ -3,7 +3,7 @@ title: C-Suite Buyer Profiles
 category: buyer-intel
 grade: B
 last_reviewed: "2026-12-14"
-tags: [buyer, persona, stakeholder, buying-committee]
+tags: [buyer, persona, stakeholder, buying-committee, C-Suite Profiles]
 lastReviewed: "2026-12-14"
 updated: "2026-12-14"
 version: "2"

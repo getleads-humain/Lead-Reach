@@ -3,18 +3,7 @@ title: "Email Provider Integration — Outreach, Salesloft, Gmail & SMTP Configu
 category: integration
 grade: A
 last_reviewed: "2026-12-14"
-tags:
-  - email
-  - outreach
-  - salesloft
-  - gmail
-  - smtp
-  - deliverability
-  - forge
-  - echo
-  - bard
-  - integration
-  - oauth2
+tags: [email, outreach, salesloft, gmail, smtp, deliverability, forge, echo, bard, integration, oauth2]
 lastReviewed: "2026-12-14"
 updated: "2026-12-14"
 version: "2"

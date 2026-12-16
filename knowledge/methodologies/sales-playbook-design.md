@@ -3,7 +3,7 @@ title: "Sales Playbook Design — Building Agent-Driven B2B Sales Systems"
 category: methodology
 grade: A
 last_reviewed: "2026-12-14"
-tags: [sales-playbook, play-design, sales-process, pipeline-management, agent-driven-selling, sequences, deal-strategy, b2b-sales]
+tags: [sales-playbook, play-design, sales-process, pipeline-management, agent-driven-selling, sequences, deal-strategy, b2b-sales, Playbook Design]
 lastReviewed: "2026-12-14"
 updated: "2026-12-14"
 version: "2"

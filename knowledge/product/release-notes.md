@@ -3,7 +3,7 @@ title: "Release Notes — LeadReach Version History and Roadmap"
 category: product
 grade: A
 last_reviewed: "2026-12-14"
-tags: [release-notes, version-history, changelog, roadmap, known-issues, features, updates]
+tags: [release-notes, version-history, changelog, roadmap, known-issues, features, updates, Platform]
 lastReviewed: "2026-12-14"
 updated: "2026-12-14"
 version: "2"

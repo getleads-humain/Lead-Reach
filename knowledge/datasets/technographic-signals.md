@@ -3,7 +3,7 @@ title: "Technographic Signals"
 category: dataset
 grade: A
 last_reviewed: "2026-12-14"
-tags: [technographic, tech-stack, signals, intent, enrichment]
+tags: [technographic, tech-stack, signals, intent, enrichment, Technographics]
 lastReviewed: "2026-12-14"
 updated: "2026-12-14"
 version: "2"

@@ -2,7 +2,7 @@
 title: "Real Estate — B2B Lead Intelligence Guide"
 slug: industry-real-estate
 category: industries
-tags: [real-estate, commercial-real-estate, cre, residential, brokerage, property-management, reit, real-estate-investment]
+tags: [real-estate, commercial-real-estate, cre, residential, brokerage, property-management, reit, real-estate-investment, "Construction & Real Estate"]
 agents: [atlas, scout, forge, sage, judge, bard]
 industries: [real-estate, commercial-real-estate, cre, residential-real-estate, brokerage, property-management, reit, investment-management]
 intent_types: [research_company, build_icp, compose_outreach]

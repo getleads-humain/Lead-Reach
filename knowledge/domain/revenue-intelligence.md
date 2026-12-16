@@ -3,7 +3,7 @@ title: "Revenue Intelligence"
 category: domain
 grade: A
 last_reviewed: "2026-12-16"
-tags: [revenue-intelligence, revops, forecasting, analytics]
+tags: [revenue-intelligence, revops, forecasting, analytics, Revenue Ops]
 lastReviewed: "2026-12-16"
 updated: "2026-12-16"
 version: "2"

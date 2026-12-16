@@ -4,7 +4,7 @@ category: dataset
 dataset_type: intent-signals
 grade: B
 last_reviewed: "2026-12-14"
-tags: [dataset, intent-signals, data-standards, taxonomy]
+tags: [dataset, intent-signals, data-standards, taxonomy, Intent Signals]
 lastReviewed: "2026-12-14"
 updated: "2026-12-14"
 version: "2"

@@ -4,7 +4,7 @@ category: technology
 tech_type: analytics-bi
 grade: B
 last_reviewed: "2026-12-14"
-tags: [technology, analytics-bi, integration, tech-stack]
+tags: [technology, analytics-bi, integration, tech-stack, "Analytics/BI"]
 lastReviewed: "2026-12-14"
 updated: "2026-12-14"
 version: "2"

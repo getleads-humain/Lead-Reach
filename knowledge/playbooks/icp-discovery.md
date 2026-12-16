@@ -2,7 +2,7 @@
 title: "ICP Discovery — Playbook"
 category: playbook
 playbook: icp-discovery
-tags: [icp, ideal-customer-profile, segmentation, fit-scoring]
+tags: [icp, ideal-customer-profile, segmentation, fit-scoring, "ICP & Research"]
 last_reviewed: "2026-12-16"
 grade: "A"
 author: "LeadReach Knowledge Team"

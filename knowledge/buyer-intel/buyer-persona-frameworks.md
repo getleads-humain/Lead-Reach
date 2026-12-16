@@ -3,7 +3,7 @@ title: Buyer Persona Frameworks
 category: buyer-intel
 grade: B
 last_reviewed: "2026-12-14"
-tags: [buyer, persona, stakeholder, buying-committee]
+tags: [buyer, persona, stakeholder, buying-committee, Personas]
 lastReviewed: "2026-12-14"
 updated: "2026-12-14"
 version: "2"

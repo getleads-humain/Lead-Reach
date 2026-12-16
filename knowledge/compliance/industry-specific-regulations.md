@@ -3,7 +3,7 @@ title: "Industry-Specific Regulations"
 category: compliance
 grade: A
 last_reviewed: "2026-12-14"
-tags: [hipaa, fca, finra, glba, ferpa, pci-dss, insurance, sector-compliance]
+tags: [hipaa, fca, finra, glba, ferpa, pci-dss, insurance, sector-compliance, Industry Regulations]
 lastReviewed: "2026-12-14"
 updated: "2026-12-14"
 version: "2"

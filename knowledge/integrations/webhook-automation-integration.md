@@ -3,19 +3,7 @@ title: "Webhook & Automation Integration — Event-Driven Workflows and Custom I
 category: integration
 grade: A
 last_reviewed: "2026-12-14"
-tags:
-  - webhooks
-  - automation
-  - zapier
-  - make
-  - event-driven
-  - flow
-  - echo
-  - forge
-  - integration
-  - hmac
-  - retry
-  - circuit-breaker
+tags: [webhooks, automation, zapier, make, event-driven, flow, echo, forge, integration, hmac, retry, circuit-breaker, Webhooks]
 lastReviewed: "2026-12-14"
 updated: "2026-12-14"
 version: "2"

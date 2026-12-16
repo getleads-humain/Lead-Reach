@@ -3,16 +3,7 @@ title: "API Reference — LeadReach REST API v1 Specification"
 category: integration
 grade: A
 last_reviewed: "2026-12-14"
-tags:
-  - api
-  - rest
-  - reference
-  - authentication
-  - pagination
-  - rate-limits
-  - openapi
-  - sdk
-  - integration
+tags: [api, rest, reference, authentication, pagination, rate-limits, openapi, sdk, integration, API]
 lastReviewed: "2026-12-14"
 updated: "2026-12-14"
 version: "2"

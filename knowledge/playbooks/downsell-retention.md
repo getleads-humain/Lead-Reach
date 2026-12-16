@@ -3,7 +3,7 @@ title: "Downsell & Retention Playbook"
 category: playbook
 grade: A
 last_reviewed: "2026-12-16"
-tags: [downsell, retention, save, churn-prevention, customer-success]
+tags: [downsell, retention, save, churn-prevention, customer-success, Renewal]
 lastReviewed: "2026-12-16"
 updated: "2026-12-16"
 version: "2"

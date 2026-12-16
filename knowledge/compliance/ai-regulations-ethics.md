@@ -3,7 +3,7 @@ title: "AI Regulations and Ethics for Lead Generation"
 category: compliance
 grade: A
 last_reviewed: "2026-12-14"
-tags: [eu-ai-act, ai-ethics, bias-detection, fairness, explainability, algorithmic-impact, lead-scoring, ai-regulation, icp-algorithms, prospecting-ai]
+tags: [eu-ai-act, ai-ethics, bias-detection, fairness, explainability, algorithmic-impact, lead-scoring, ai-regulation, icp-algorithms, prospecting-ai, AI Ethics]
 lastReviewed: "2026-12-14"
 updated: "2026-12-14"
 version: "2"

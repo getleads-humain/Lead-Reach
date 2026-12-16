@@ -3,7 +3,7 @@ title: "CAN-SPAM, CASL, and International Email Law Compliance"
 category: compliance
 grade: A
 last_reviewed: "2026-12-14"
-tags: [can-spam, casl, pecr, spam-act, email-compliance, unsubscribe, b2b-cold-email, international-law, cold-outreach, opt-out]
+tags: [can-spam, casl, pecr, spam-act, email-compliance, unsubscribe, b2b-cold-email, international-law, cold-outreach, opt-out, "CAN-SPAM/CASL"]
 lastReviewed: "2026-12-14"
 updated: "2026-12-14"
 version: "2"

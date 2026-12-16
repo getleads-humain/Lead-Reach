@@ -3,7 +3,7 @@ title: "Lead Scoring Deep Dive — Predictive, Behavioral, and Fit-Based Models 
 category: methodology
 grade: A
 last_reviewed: "2026-12-14"
-tags: [lead-scoring, predictive-scoring, behavioral-scoring, fit-intent, icp, qualification, mql, sql, decay-models, scoring-algorithms]
+tags: [lead-scoring, predictive-scoring, behavioral-scoring, fit-intent, icp, qualification, mql, sql, decay-models, scoring-algorithms, Lead Scoring]
 lastReviewed: "2026-12-14"
 updated: "2026-12-14"
 version: "2"

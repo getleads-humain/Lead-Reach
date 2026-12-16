@@ -2,7 +2,7 @@
 title: "Multi-Threaded Selling — Playbook"
 category: playbook
 playbook: multi-threaded-selling
-tags: [multi-thread, enterprise, consensus-buying, stakeholder-mapping]
+tags: [multi-thread, enterprise, consensus-buying, stakeholder-mapping, Deal Execution]
 last_reviewed: "2026-12-16"
 grade: "A"
 author: "LeadReach Knowledge Team"

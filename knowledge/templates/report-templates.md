@@ -4,7 +4,7 @@ slug: templates-reports
 category: template
 grade: A
 last_reviewed: "2026-12-14"
-tags: [reports, pipeline, forecast, revenue, campaign, territory, agent-performance, kpi, benchmarks, executive-dashboard]
+tags: [reports, pipeline, forecast, revenue, campaign, territory, agent-performance, kpi, benchmarks, executive-dashboard, Reports]
 agents: [sage, judge, atlas, flow, echo, bard]
 intent_types: [score_lead, build_icp, research_company]
 priority: 95

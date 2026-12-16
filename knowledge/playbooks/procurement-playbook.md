@@ -2,7 +2,7 @@
 title: "Procurement Playbook — Playbook"
 category: playbook
 playbook: procurement-playbook
-tags: [procurement, vendor-management, legal, contracts, purchasing, compliance]
+tags: [procurement, vendor-management, legal, contracts, purchasing, compliance, "Pricing & Negotiation"]
 last_reviewed: "2026-12-14"
 grade: "A"
 author: "LeadReach Knowledge Team"

@@ -2,7 +2,7 @@
 title: "Mexico — B2B Lead Intelligence & Compliance Guide"
 slug: region-mexico
 category: region
-tags: [mexico, mx, lfpdppp, b2b, north-america, rfc, cfdi, nearshoring, data-protection]
+tags: [mexico, mx, lfpdppp, b2b, north-america, rfc, cfdi, nearshoring, data-protection, LATAM]
 agents: [atlas, scout, forge, sage, judge, bard]
 regions: [mexico, mx, north-america, latin-america]
 intent_types: [research_company, build_icp, compose_outreach, find_suppliers]

@@ -2,7 +2,7 @@
 title: "Brazil — B2B Lead Intelligence & Compliance Guide"
 slug: region-brazil
 category: region
-tags: [brazil, br, lgpd, b2b, south-america, cnpj, data-protection, pix]
+tags: [brazil, br, lgpd, b2b, south-america, cnpj, data-protection, pix, LATAM]
 agents: [atlas, scout, forge, sage, judge, bard]
 regions: [brazil, br, south-america, latin-america]
 intent_types: [research_company, build_icp, compose_outreach, find_suppliers]

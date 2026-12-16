@@ -3,7 +3,7 @@ title: "Objection Handling Framework — Systematic Reframing for B2B Sales Inte
 category: methodology
 grade: A
 last_reviewed: "2026-12-14"
-tags: [objection-handling, sales-objections, reframing, negotiation, buyer-psychology, competitive-displacement, deal-objections, b2b-sales]
+tags: [objection-handling, sales-objections, reframing, negotiation, buyer-psychology, competitive-displacement, deal-objections, b2b-sales, Objection Handling]
 lastReviewed: "2026-12-14"
 updated: "2026-12-14"
 version: "2"

@@ -2,7 +2,7 @@
 title: "Media — B2B Lead Intelligence Guide"
 slug: industry-media
 category: industries
-tags: [media, publishing, digital-media, content, ad-tech, streaming, creator-economy, social-media]
+tags: [media, publishing, digital-media, content, ad-tech, streaming, creator-economy, social-media, "Gaming & Media"]
 agents: [atlas, scout, forge, sage, judge, bard]
 industries: [media, publishing, digital-media, content-creation, ad-technology, streaming, creator-economy, social-media, news-media]
 intent_types: [research_company, build_icp, compose_outreach]

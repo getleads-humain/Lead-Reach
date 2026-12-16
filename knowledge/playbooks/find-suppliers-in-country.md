@@ -2,7 +2,7 @@
 title: "Playbook: Find Industry Suppliers in a Specific Country"
 slug: playbook-find-suppliers-in-country
 category: playbooks
-tags: [playbook, suppliers, discovery, country, agriculture, manufacturing]
+tags: [playbook, suppliers, discovery, country, agriculture, manufacturing, "ICP & Research"]
 agents: [atlas, scout, forge, sage, judge, bard, flow, echo]
 industries: [agriculture, manufacturing, food, trade]
 intent_types: [research_company, discover_places, build_icp]

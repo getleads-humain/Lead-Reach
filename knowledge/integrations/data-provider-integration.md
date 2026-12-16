@@ -3,19 +3,7 @@ title: "Data Provider Integration — ZoomInfo, Apollo, Clearbit & Enrichment So
 category: integration
 grade: A
 last_reviewed: "2026-12-14"
-tags:
-  - data-provider
-  - zoominfo
-  - apollo
-  - clearbit
-  - enrichment
-  - intent-data
-  - technographics
-  - scout
-  - sage
-  - atlas
-  - integration
-  - oauth2
+tags: [data-provider, zoominfo, apollo, clearbit, enrichment, intent-data, technographics, scout, sage, atlas, integration, oauth2, Data Providers]
 lastReviewed: "2026-12-14"
 updated: "2026-12-14"
 version: "2"

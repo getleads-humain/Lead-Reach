@@ -4,7 +4,7 @@ category: template
 template_type: roi-calculator
 grade: B
 last_reviewed: "2026-12-14"
-tags: [template, roi-calculator, framework]
+tags: [template, roi-calculator, framework, ROI Calculators]
 lastReviewed: "2026-12-14"
 updated: "2026-12-14"
 version: "2"

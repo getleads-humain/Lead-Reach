@@ -2,7 +2,7 @@
 title: "Sales Enablement Framework — Content, Coaching & Capability Development"
 last_reviewed: "2026-12-14"
 grade: A
-tags: [domain, enablement, coaching, content, onboarding, training, bard, judge]
+tags: [domain, enablement, coaching, content, onboarding, training, bard, judge, Sales Enablement]
 lastReviewed: "2026-12-14"
 updated: "2026-12-14"
 version: "2"

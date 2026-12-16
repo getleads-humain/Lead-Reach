@@ -2,7 +2,7 @@
 title: "Referral Program — Playbook"
 category: playbook
 playbook: referral-program
-tags: [referral, word-of-mouth, advocacy, customer-led-growth, incentivization]
+tags: [referral, word-of-mouth, advocacy, customer-led-growth, incentivization, Partner]
 last_reviewed: "2026-12-14"
 grade: "A"
 author: "LeadReach Knowledge Team"

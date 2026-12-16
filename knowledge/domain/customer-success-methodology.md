@@ -2,7 +2,7 @@
 title: "Customer Success Methodology — Health Scoring, Retention & Expansion"
 last_reviewed: "2026-12-14"
 grade: A
-tags: [domain, customer-success, retention, expansion, churn, health-score, echo, sage]
+tags: [domain, customer-success, retention, expansion, churn, health-score, echo, sage, Customer Success]
 lastReviewed: "2026-12-14"
 updated: "2026-12-14"
 version: "2"

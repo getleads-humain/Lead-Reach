@@ -2,7 +2,7 @@
 title: "AI Infrastructure — B2B Lead Intelligence Guide"
 category: industry
 slug: ai-infrastructure
-tags: [ai-infrastructure, llmops, vector-db, mlops, gpu, fine-tuning, rag, inference, foundation-models, ai-chips]
+tags: [ai-infrastructure, llmops, vector-db, mlops, gpu, fine-tuning, rag, inference, foundation-models, ai-chips, "AI/ML"]
 agents: [atlas, scout, forge, sage, judge, bard]
 industries: [ai-infrastructure, mlops, llmops, gpu-cloud, vector-database, ai-observability]
 intent_types: [research_company, build_icp, compose_outreach]

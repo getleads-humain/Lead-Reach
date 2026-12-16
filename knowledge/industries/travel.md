@@ -2,7 +2,7 @@
 title: "Travel Technology — B2B Lead Intelligence Guide"
 slug: industry-travel
 category: industries
-tags: [travel, travel-tech, ota, corporate-travel, booking, airline-tech, hospitality-tech, tours]
+tags: [travel, travel-tech, ota, corporate-travel, booking, airline-tech, hospitality-tech, tours, "Hospitality & Travel"]
 agents: [atlas, scout, forge, sage, judge, bard]
 industries: [travel, travel-technology, ota, corporate-travel, airline-technology, booking-platforms, tour-operators, travel-saas]
 intent_types: [research_company, build_icp, compose_outreach]

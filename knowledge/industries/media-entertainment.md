@@ -2,7 +2,7 @@
 title: "Media & Entertainment Industry — Prospecting Guide, Signals, and Buyer Personas"
 slug: industry-media-entertainment
 category: industries
-tags: [media, entertainment, streaming, gaming, publishing, sports, content]
+tags: [media, entertainment, streaming, gaming, publishing, sports, content, "Gaming & Media"]
 agents: [atlas, scout, forge, sage, judge, bard]
 industries: [media, entertainment, streaming, gaming, publishing, sports-media]
 intent_types: [research_company, build_icp, compose_outreach]

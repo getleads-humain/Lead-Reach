@@ -3,7 +3,7 @@ title: "Outreach Automation Engine"
 category: product
 grade: A
 last_reviewed: "2026-12-16"
-tags: [outreach, automation, sequences, cadence, email, linkedin, personalization]
+tags: [outreach, automation, sequences, cadence, email, linkedin, personalization, Agent Pipeline]
 lastReviewed: "2026-12-16"
 updated: "2026-12-16"
 version: "2"

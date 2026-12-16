@@ -2,7 +2,7 @@
 title: "Canada — B2B Lead Intelligence & Compliance Guide"
 slug: region-canada
 category: region
-tags: [canada, casl, pipeda, quebec-law-25, b2b, north-america, alberta-pipa, bc-pipa]
+tags: [canada, casl, pipeda, quebec-law-25, b2b, north-america, alberta-pipa, bc-pipa, North America]
 agents: [atlas, scout, forge, sage, judge, bard]
 regions: [canada, ca, north-america]
 intent_types: [research_company, build_icp, compose_outreach, find_suppliers]

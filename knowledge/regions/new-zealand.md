@@ -2,7 +2,7 @@
 title: "New Zealand — B2B Lead Intelligence & Compliance Guide"
 slug: region-new-zealand
 category: region
-tags: [new-zealand, nz, privacy-act, b2b, oceania, data-protection, anz]
+tags: [new-zealand, nz, privacy-act, b2b, oceania, data-protection, anz, APAC]
 agents: [atlas, scout, forge, sage, judge, bard]
 regions: [new-zealand, nz, oceania, anz]
 intent_types: [research_company, build_icp, compose_outreach, find_suppliers]

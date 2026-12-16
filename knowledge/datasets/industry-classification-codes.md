@@ -3,7 +3,7 @@ title: "Industry Classification Codes"
 category: dataset
 grade: A
 last_reviewed: "2026-12-14"
-tags: [sic, naics, gics, industry-codes, classification, taxonomy]
+tags: [sic, naics, gics, industry-codes, classification, taxonomy, Industry Codes]
 lastReviewed: "2026-12-14"
 updated: "2026-12-14"
 version: "2"

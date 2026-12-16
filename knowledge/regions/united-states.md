@@ -2,7 +2,7 @@
 title: "United States — B2B Lead Intelligence & Compliance Guide"
 slug: region-united-states
 category: region
-tags: [us, usa, united-states, north-america, ccpa, cpca, tcpa, can-spam, b2b]
+tags: [us, usa, united-states, north-america, ccpa, cpca, tcpa, can-spam, b2b, North America]
 agents: [atlas, scout, forge, sage, judge, bard]
 regions: [us, usa, united-states, america, north-america]
 intent_types: [research_company, build_icp, compose_outreach, find_suppliers]

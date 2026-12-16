@@ -2,7 +2,7 @@
 title: "Logistics — B2B Lead Intelligence Guide"
 slug: industry-logistics
 category: industries
-tags: [logistics, freight, shipping, warehousing, 3pl, supply-chain, last-mile, tms, wms]
+tags: [logistics, freight, shipping, warehousing, 3pl, supply-chain, last-mile, tms, wms, "Logistics & Supply Chain"]
 agents: [atlas, scout, forge, sage, judge, bard]
 industries: [logistics, freight, shipping, warehousing, 3pl, supply-chain-technology, last-mile, tms, wms]
 intent_types: [research_company, build_icp, compose_outreach]

@@ -3,7 +3,7 @@ title: "Lead Scoring Engine"
 category: product
 grade: A
 last_reviewed: "2026-12-16"
-tags: [lead-scoring, scoring, qualification, prioritization, model, ai]
+tags: [lead-scoring, scoring, qualification, prioritization, model, ai, Analytics]
 lastReviewed: "2026-12-16"
 updated: "2026-12-16"
 version: "2"

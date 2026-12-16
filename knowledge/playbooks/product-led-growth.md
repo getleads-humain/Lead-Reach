@@ -2,7 +2,7 @@
 title: "Product-Led Growth (PLG) — Playbook"
 category: playbook
 playbook: product-led-growth
-tags: [PLG, freemium, trial, self-serve, product-qualified-lead, activation]
+tags: [PLG, freemium, trial, self-serve, product-qualified-lead, activation, Inbound]
 last_reviewed: "2026-12-14"
 grade: "A"
 author: "LeadReach Knowledge Team"

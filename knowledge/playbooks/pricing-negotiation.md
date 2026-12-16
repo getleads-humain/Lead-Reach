@@ -2,7 +2,7 @@
 title: "Pricing Negotiation — Playbook"
 category: playbook
 playbook: pricing-negotiation
-tags: [pricing, negotiation, discounting, deal-structure, value-selling]
+tags: [pricing, negotiation, discounting, deal-structure, value-selling, "Pricing & Negotiation"]
 last_reviewed: "2026-12-14"
 grade: "A"
 author: "LeadReach Knowledge Team"

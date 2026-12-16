@@ -3,7 +3,7 @@ title: "EdTech University Selling"
 category: case-study
 grade: A
 last_reviewed: "2026-12-14"
-tags: [edtech, higher-education, university, procurement, long-cycle, committee]
+tags: [edtech, higher-education, university, procurement, long-cycle, committee, Education]
 lastReviewed: "2026-12-14"
 updated: "2026-12-14"
 version: "2"

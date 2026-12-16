@@ -2,7 +2,7 @@
 title: "Deal Velocity Optimization — Methodology, Bottleneck Analysis & Acceleration"
 last_reviewed: "2026-12-14"
 grade: A
-tags: [domain, velocity, cycle-time, acceleration, deal-momentum, sage, atlas]
+tags: [domain, velocity, cycle-time, acceleration, deal-momentum, sage, atlas, Pipeline Mgmt]
 lastReviewed: "2026-12-14"
 updated: "2026-12-14"
 version: "2"

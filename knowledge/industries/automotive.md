@@ -2,7 +2,7 @@
 title: "Automotive & Mobility — B2B Lead Intelligence Guide"
 slug: industry-automotive
 category: industries
-tags: [automotive, mobility, connected-vehicle, ev, autonomous-driving, smart-mobility, fleet-management, automotive-software, oem, tier-1]
+tags: [automotive, mobility, connected-vehicle, ev, autonomous-driving, smart-mobility, fleet-management, automotive-software, oem, tier-1, "Automotive & Mobility"]
 agents: [atlas, scout, forge, sage, judge, bard]
 industries: [automotive, mobility, connected-vehicle, electric-vehicle, autonomous-driving, fleet-management, automotive-software, smart-mobility, maaS]
 intent_types: [research_company, build_icp, compose_outreach]

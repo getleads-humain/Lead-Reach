@@ -3,7 +3,7 @@ title: "Sales Operations Excellence"
 category: domain
 grade: A
 last_reviewed: "2026-12-16"
-tags: [sales-ops, operations, crm, process, automation]
+tags: [sales-ops, operations, crm, process, automation, Revenue Ops]
 lastReviewed: "2026-12-16"
 updated: "2026-12-16"
 version: "2"

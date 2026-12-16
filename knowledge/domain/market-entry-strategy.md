@@ -2,7 +2,7 @@
 title: "Market Entry Strategy — Assessment, Planning & Execution"
 last_reviewed: "2026-12-14"
 grade: A
-tags: [domain, market-entry, strategy, expansion, segmentation, scout, sage, atlas]
+tags: [domain, market-entry, strategy, expansion, segmentation, scout, sage, atlas, Market Strategy]
 lastReviewed: "2026-12-14"
 updated: "2026-12-14"
 version: "2"

@@ -2,7 +2,7 @@
 title: "AgTech & Agriculture Technology — B2B Lead Intelligence Guide"
 slug: industry-agtech
 category: industries
-tags: [agtech, agriculture-technology, precision-agriculture, farm-management, agronomy, iot-agriculture, ag-analytics, supply-chain, sustainability, crop-science]
+tags: [agtech, agriculture-technology, precision-agriculture, farm-management, agronomy, iot-agriculture, ag-analytics, supply-chain, sustainability, crop-science, "Agriculture & AgTech"]
 agents: [atlas, scout, forge, sage, judge, bard]
 industries: [agtech, agriculture-technology, precision-agriculture, farm-management, crop-science, agricultural-iot, ag-supply-chain, sustainability-agriculture, livestock-technology]
 intent_types: [research_company, build_icp, compose_outreach]

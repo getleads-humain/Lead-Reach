@@ -2,7 +2,7 @@
 title: "Philippines — B2B Lead Intelligence & Compliance Guide"
 slug: region-philippines
 category: region
-tags: [philippines, ph, dpa, b2b, southeast-asia, asean, data-privacy-act, bpo]
+tags: [philippines, ph, dpa, b2b, southeast-asia, asean, data-privacy-act, bpo, APAC]
 agents: [atlas, scout, forge, sage, judge, bard]
 regions: [philippines, ph, southeast-asia, asean]
 intent_types: [research_company, build_icp, compose_outreach, find_suppliers]

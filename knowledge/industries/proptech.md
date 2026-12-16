@@ -2,7 +2,7 @@
 title: "PropTech & Real Estate Technology — B2B Lead Intelligence Guide"
 slug: industry-proptech
 category: industries
-tags: [proptech, real-estate-technology, cre, property-management, reit, smart-buildings, iot, facility-management, construction-tech, spatial-analytics]
+tags: [proptech, real-estate-technology, cre, property-management, reit, smart-buildings, iot, facility-management, construction-tech, spatial-analytics, "Construction & Real Estate"]
 agents: [atlas, scout, forge, sage, judge, bard]
 industries: [proptech, real-estate-technology, commercial-real-estate, property-management, smart-buildings, facility-management, construction-tech, reit, residential-real-estate]
 intent_types: [research_company, build_icp, compose_outreach]

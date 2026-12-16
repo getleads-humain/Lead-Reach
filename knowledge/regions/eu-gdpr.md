@@ -3,6 +3,7 @@ title: "European Union (GDPR) — Regional Playbook"
 category: region
 slug: eu-gdpr
 redirect: region-european-union
+tags: ["Europe & GDPR", GDPR, eu]
 last_reviewed: "2026-12-14"
 lastReviewed: "2026-12-14"
 updated: "2026-12-14"

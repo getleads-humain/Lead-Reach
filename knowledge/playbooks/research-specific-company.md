@@ -2,7 +2,7 @@
 title: "Playbook: Research a Specific Company (Deep Profile)"
 slug: playbook-research-specific-company
 category: playbooks
-tags: [playbook, company-research, deep-profile, intelligence]
+tags: [playbook, company-research, deep-profile, intelligence, "ICP & Research"]
 agents: [atlas, scout, forge, sage, judge, bard, echo]
 intent_types: [research_company]
 priority: 88

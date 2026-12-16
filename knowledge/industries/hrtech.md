@@ -2,7 +2,7 @@
 title: "HR Tech & Human Resources Technology — B2B Lead Intelligence Guide"
 slug: industry-hrtech
 category: industries
-tags: [hrtech, human-resources, hcm, ats, payroll, talent-acquisition, employee-engagement, workforce-management, performance-management, benefits-administration]
+tags: [hrtech, human-resources, hcm, ats, payroll, talent-acquisition, employee-engagement, workforce-management, performance-management, benefits-administration, HR Tech]
 agents: [atlas, scout, forge, sage, judge, bard]
 industries: [hrtech, human-resources-technology, hcm, talent-acquisition, workforce-management, payroll, employee-experience, benefits, people-analytics, hr-compliance]
 intent_types: [research_company, build_icp, compose_outreach]

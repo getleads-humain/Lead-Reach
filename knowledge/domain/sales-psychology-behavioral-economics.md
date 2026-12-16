@@ -3,7 +3,7 @@ title: "Sales Psychology & Behavioral Economics"
 category: domain
 grade: A
 last_reviewed: "2026-12-15"
-tags: [psychology, behavioral-economics, persuasion, decision-making]
+tags: [psychology, behavioral-economics, persuasion, decision-making, Sales Psychology]
 lastReviewed: "2026-12-15"
 updated: "2026-12-15"
 version: "2"

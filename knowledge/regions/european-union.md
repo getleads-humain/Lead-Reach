@@ -2,7 +2,7 @@
 title: "European Union — B2B Prospecting & GDPR-Compliant Outreach Guide"
 slug: region-european-union
 category: region
-tags: [european-union, eu, europe, gdpr, b2b, eprivacy]
+tags: [european-union, eu, europe, gdpr, b2b, eprivacy, "Europe & GDPR"]
 agents: [atlas, scout, forge, sage, judge, bard]
 regions: [european-union, eu, europe]
 intent_types: [research_company, research_person, build_icp, compose_outreach]

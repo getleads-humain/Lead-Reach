@@ -2,7 +2,7 @@
 title: "Agriculture & Food Trade — Prospecting Guide (incl. Dragonfruit Case Study)"
 slug: industry-agriculture-food-trade
 category: industries
-tags: [agriculture, food, trade, supply-chain, exporters, importers, dragonfruit, vietnam]
+tags: [agriculture, food, trade, supply-chain, exporters, importers, dragonfruit, vietnam, "Agriculture & AgTech"]
 agents: [atlas, scout, forge, sage, judge, bard]
 industries: [agriculture, food, agribusiness, trade, export, import]
 regions: [vietnam, southeast-asia, global]

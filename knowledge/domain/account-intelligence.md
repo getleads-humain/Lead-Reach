@@ -3,7 +3,7 @@ title: "Account Intelligence"
 category: domain
 grade: A
 last_reviewed: "2026-12-14"
-tags: [account-intelligence, account-research, company-analysis, strategic-accounts]
+tags: [account-intelligence, account-research, company-analysis, strategic-accounts, Account-Based Marketing]
 lastReviewed: "2026-12-14"
 updated: "2026-12-14"
 version: "2"

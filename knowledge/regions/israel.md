@@ -2,7 +2,7 @@
 title: "Israel — B2B Lead Intelligence & Compliance Guide"
 slug: region-israel
 category: region
-tags: [israel, il, ppa, b2b, middle-east, cybersecurity, startup-nation, data-protection]
+tags: [israel, il, ppa, b2b, middle-east, cybersecurity, startup-nation, data-protection, MENA]
 agents: [atlas, scout, forge, sage, judge, bard]
 regions: [israel, il, middle-east]
 intent_types: [research_company, build_icp, compose_outreach, find_suppliers]

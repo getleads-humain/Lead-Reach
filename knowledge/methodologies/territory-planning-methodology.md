@@ -3,7 +3,7 @@ title: "Territory Planning Methodology — Data-Driven Sales Territory Design & 
 category: methodology
 grade: A
 last_reviewed: "2026-12-14"
-tags: [territory-planning, sales-territory, segmentation, account-mapping, TAM, quota-allocation, balance, optimization]
+tags: [territory-planning, sales-territory, segmentation, account-mapping, TAM, quota-allocation, balance, optimization, Territory Planning]
 lastReviewed: "2026-12-14"
 updated: "2026-12-14"
 version: "2"

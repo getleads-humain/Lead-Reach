@@ -2,7 +2,7 @@
 title: "Account-Based Marketing (ABM) — Methodology, Tiering & Orchestration"
 last_reviewed: "2026-12-14"
 grade: A
-tags: [domain, abm, account-based, targeting, personalization, atlas, bard, scout]
+tags: [domain, abm, account-based, targeting, personalization, atlas, bard, scout, Account-Based Marketing]
 lastReviewed: "2026-12-14"
 updated: "2026-12-14"
 version: "2"
