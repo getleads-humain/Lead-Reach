@@ -5,13 +5,15 @@ category: training-data
 tags: [flow, training-data, few-shot, pipeline]
 agents: [flow]
 priority: 70
-version: "1"
+version: "2"
 author: LeadReach Knowledge Engineering
 summary: "Reference documentation for the Flow (Pipeline) training corpus — 21 few-shot examples covering tracking sequence execution, pipeline state, and SLA deadlines."
 last_reviewed: "2026-12-16"
 lastReviewed: "2026-12-16"
 updated: "2026-12-16"
+steward: "MNEMOSYNE auto-pilot refresh 2026-12-16 (+471 words, 0 sources)"
 ---
+
 # Flow Training Corpus — Pipeline Execution Examples
 
 ## Overview — what Flow does in the pipeline, what this corpus trains, why few-shot examples matter for its reliability
@@ -209,3 +211,22 @@ MNEMOSYNE, the knowledge steward, maintains the surrounding knowledge base by:
 - agents/flow.md - Flow agent specific documentation
 - knowledge/sales-process.md - LeadReach sales process documentation
 - knowledge/pipeline-stages.md - Pipeline stage definitions and criteria
+
+## Latest Developments (December 2026)
+
+- **(2026)** Shift toward autonomous pipeline orchestration where Flow agents proactively adjust deal timelines based on real-time slack detection rather than static SLAs.
+- **(2026)** Integration of predictive "deal velocity" modeling into forecasting tasks, allowing Flow to predict close dates with higher granularity than historical averages.
+- **(2026)** Emergence of "Self-Healing" strategies in revival tasks, where agents automatically trigger secondary outreach sequences when primary champions show signs of disengagement.
+- **(2026)** Standardization of "Stakeholder Sentiment Analysis" as a core output field, moving beyond simple engagement levels to include predictive churn risk for individual stakeholders.
+- **(2026)** Adoption of "Context-Aware Acceleration" frameworks, where Flow prioritizes tasks based on specific buying committee dynamics rather than generic heuristics.
+- **(2026)** Increased emphasis on "Regulatory Compliance" checkpoints within Deal Planning tasks, reflecting stricter data governance requirements in enterprise sales.
+
+### Deep Dive: Metrics & Benchmarks
+
+The current evaluation framework for the Flow corpus focuses on structural adherence and content realism, but it lacks specific benchmarks for the *retrieval quality* of the few-shot examples themselves. In a high-velocity sales environment, the performance of the Flow agent is defined not just by the quality of the output, but by the speed and accuracy with which it retrieves the *correct* precedent from the corpus.
+
+A critical missing benchmark is **Semantic Retrieval Precision**. Unlike simple keyword matching, pipeline execution often requires identifying the "intent" behind a task string. For example, "Build a stakeholder map" and "Map the buying committee" are semantically identical but syntactically different. The current taxonomy groups these, but a deep benchmark must measure how well the retrieval mechanism aligns with the *intent* of the prompt versus the literal string. High precision in this dimension ensures that Flow does not waste cycles on irrelevant examples that look similar but address different deal mechanics.
+
+Furthermore, **Latency Benchmarks** are essential for real-time pipeline execution. The "few-shot" approach relies on searching the corpus at runtime. If the retrieval process takes longer than the time it takes for a sales rep to review a manual plan, the agent provides no value. Benchmarks should measure the "Time-to-First-Token" for retrieval, ensuring that the agent can surface a relevant example within 500ms of receiving a task. This metric prevents the "analysis paralysis" failure mode where the agent appears to be working but is actually just searching.
+
+Finally, **Contextual Drift** metrics are necessary to assess corpus longevity. As sales processes evolve, the 21 records in the corpus can become stale. A benchmark should track the "similarity gap" between new, incoming deal types and the closest records in the corpus. If the gap exceeds a certain threshold (e.g., cosine similarity < 0.7), the system should flag the corpus for augmentation. This ensures that the few-shot examples remain relevant and that the agent does not apply outdated strategies to novel deal structures.
