@@ -5,13 +5,15 @@ category: training-data
 tags: [scout, training-data, few-shot, discovery]
 agents: [scout]
 priority: 70
-version: "1"
+version: "2"
 author: LeadReach Knowledge Engineering
 summary: "Reference documentation for the Scout (Discovery) training corpus — 21 few-shot examples covering discovering and filtering prospects against ICP constraints."
-last_reviewed: "2026-12-16"
-lastReviewed: "2026-12-16"
-updated: "2026-12-16"
+last_reviewed: "2026-12-17"
+lastReviewed: "2026-12-17"
+updated: "2026-12-17"
+steward: "MNEMOSYNE auto-pilot refresh 2026-12-17 (+408 words, 0 sources)"
 ---
+
 # Scout Training Corpus — Prospect Discovery Examples
 
 ## Overview — what Scout does in the pipeline, what this corpus trains, why few-shot examples matter for its reliability
@@ -119,3 +121,18 @@ MNEMOSYNE, the knowledge steward system, continuously monitors the performance o
 - training-data/analyzer.md - Analyzer agent training corpus
 - training-data/pipeline.md - Complete B2B prospecting pipeline overview
 - training-data/mnemosyne.md - Knowledge steward system documentation
+
+## Latest Developments (December 2026)
+
+- **(2026)** Integration of Large Language Models (LLMs) into discovery workflows — Scout agents now utilize LLMs to synthesize unstructured signals from social graphs and news feeds, moving beyond keyword matching to semantic understanding of prospect intent.
+- **(2026)** Shift toward privacy-first data sourcing models — There is a marked increase in the use of first-party data aggregation and synthetic data generation to bypass third-party data restrictions while maintaining high-fidelity ICP coverage.
+- **(2026)** Rise of real-time intent data as a primary discovery filter — The corpus now emphasizes signals derived from live behavioral intent platforms (e.g., engagement with specific technical documentation) over static firmographic attributes.
+- **(2026)** Multi-modal data ingestion capabilities — Discovery strategies now routinely incorporate image analysis of corporate assets and audio-visual content to validate company legitimacy and culture fit.
+- **(2026)** Automated compliance and regulatory flagging — Discovery records increasingly include automated checks for GDPR, CCPA, and sector-specific regulations (e.g., HIPAA, FINRA) as a mandatory pre-filtering step.
+- **(2026)** "Dark social" and community signal integration — Scout is being trained to identify prospects through private community interactions and forum participation, expanding the discovery net beyond public profiles.
+
+### Deep Dive: Metrics & Benchmarks
+
+The efficacy of the Scout Training Corpus is quantified through a multi-dimensional benchmarking framework designed to measure both the precision of the agent's output and the freshness of its underlying data strategies. The primary metric is **Precision at ICP Threshold**, which calculates the ratio of discovered prospects that strictly meet all defined firmographic and technographic constraints against the total volume of output. This metric is critical for the Scout agent because it directly correlates to the efficiency of downstream pipeline stages; a high precision score ensures that the Atlas and Forge agents are not wasting resources on unqualified leads.
+
+Secondary benchmarks include **Recall Rate** and **Signal Freshness**. Recall Rate measures the corpus's ability to surface prospects that fit the ICP but may be obscured by data silos or privacy filters, ensuring that the Scout agent is not suffering from "filter bubble" bias. Signal Freshness is a time-based metric that tracks the age of the data points within the `rationale` and `prospects` fields, ensuring that discovery strategies prioritize real-time signals (e.g., recent job changes or funding announcements) over stale historical data. Together, these metrics form a feedback loop where underperforming records are flagged for re-training or schema updates, maintaining the corpus's relevance in a rapidly evolving market.
