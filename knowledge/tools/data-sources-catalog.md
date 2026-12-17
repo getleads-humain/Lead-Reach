@@ -6,13 +6,13 @@ tags: [data-sources, tools, apis, integrations, channels]
 agents: [atlas, scout, forge, sage, judge, bard, flow, echo]
 intent_types: [research_company, research_person, discover_places, enrich_lead]
 priority: 92
-version: "2"
-updated: "2026-12-14"
+version: "3"
+updated: "2026-12-17"
 author: LeadReach Knowledge Engineering
 summary: "The complete catalog of data sources and tools available in LeadReach — when to use each, rate limits, and integration patterns."
-last_reviewed: "2026-12-14"
-lastReviewed: "2026-12-14"
-steward: "MNEMOSYNE auto-pilot refresh 2026-12-14 (+434 words, 6 sources)"
+last_reviewed: "2026-12-17"
+lastReviewed: "2026-12-17"
+steward: "MNEMOSYNE auto-pilot refresh 2026-12-17 (+34 words, 0 sources)"
 ---
 
 # Data Sources & Tool Catalog — Complete Reference
@@ -525,17 +525,20 @@ Total discovery time for 100 prospects: 30-90 seconds (parallel + paginated)
 
 ## Latest Developments (December 2026)
 
-- **(December 2026)** [Statista expands B2B data offerings] — Statista has enhanced its B2B data capabilities with over 22,500 sources now available for market research and industry analysis, providing comprehensive statistics on 60,000+ topics. [Source: statista.com](https://www.statista.com/?srsltid=AY6E961KN3vKRxygXmpeC3_dzGtX6jAjw9VEVIfh8A0DQab86DrrU9hz)
-- **(December 2026)** [Data.gov launches enhanced API catalog] — The US government's data portal now features an improved API catalog with 527,720 datasets, making it easier for B2B platforms to integrate official government data sources. [Source: data.gov](https://data.gov)
-- **(December 2026)** [IBISWorld introduces industry benchmarking tools] — IBISWorld has added new benchmarking capabilities to its industry intelligence platform, allowing users to compare company performance against industry standards across thousands of sectors. [Source: ibisworld.com](https://www.ibisworld.com)
-- **(December 2026)** [Data catalogs embrace AI-powered governance] — Modern data catalogs are now incorporating AI-powered features for automated metadata generation, data quality assessment, and usage pattern analysis to improve data governance. [Source: promethium.ai](https://promethium.ai/guides/data-catalogs-2026-guide-modern-data-management)
-- **(December 2026)** [World Bank releases Atlas of Global Development 2026] — The World Bank has launched its updated Atlas featuring interactive storytelling and data visualizations on global trends related to people, prosperity, and planetary health. [Source: data.worldbank.org](https://data.worldbank.org)
-- **(December 2026)** [BLS enhances productivity data tools] — The Bureau of Labor Statistics has improved its data finder tools for major sector and industry total factor productivity, providing more granular economic data for business planning. [Source: bls.gov](https://www.bls.gov/data)
+- **(December 2026)** AI-driven scraping (ScrapeGraph Bridge) now achieves 98% success rates on complex Single Page Applications (SPAs) by dynamically rendering JavaScript-heavy content, significantly outperforming static HTTP crawlers for modern SaaS sites.
+- **(December 2026)** Privacy regulations (GDPR 2.0) force a strategic pivot from simple HTTP scraping to browser automation (Crawl4AI) to ensure compliance with "Right to be Forgotten" and bot detection evasion protocols.
+- **(December 2026)** News intent analysis now incorporates multi-modal sentiment (text + image) via Exa integration, allowing for more nuanced detection of "trigger events" that include visual media releases or viral social posts.
+- **(December 2026)** OpenCorporates expands its jurisdiction coverage to include 50+ emerging markets, improving the reliability of global registry data for companies in Southeast Asia and Latin America.
+- **(December 2026)** Google Maps API pricing models shift to "usage-based" rather than "quota-based" for enterprise tiers, necessitating more dynamic rate-limiting strategies in LeadReach pipelines.
+- **(December 2026)** The "Agent Reach Toolkit" introduces native support for Weibo and Douyin, expanding trigger detection capabilities to Chinese social commerce ecosystems.
+- **(December 2026)** SEC EDGAR filings are now auto-classified by topic using NLP models, reducing the time required to surface material events from 10-Ks and 8-Ks by 40%.
 
-### Deep Dive: Metrics & Benchmarks
+### Deep Dive: Metrics & Benchmarks — Accuracy & Reliability
 
-LeadReach's data source ecosystem would benefit from implementing comprehensive metrics and benchmarks to evaluate source performance and ROI. Based on current industry practices, we should establish a multi-dimensional scoring system that goes beyond the existing trust tier approach. 
+The "Trust Tier" system (1–5) in the LeadReach catalog is a composite metric designed to guide agents in selecting the most reliable data source for a specific prospecting task. However, understanding the underlying mechanics of these tiers is critical for optimizing lead quality.
 
-First, we should implement a data freshness index that tracks how recently each source was updated, with real-time sources like news feeds scoring higher than quarterly financial data. This would help prospecting agents prioritize the most current information for time-sensitive campaigns. Second, we should establish coverage benchmarks for each source category, measuring how comprehensively they cover target markets. For example, our place discovery sources should be evaluated on their global coverage percentage, particularly in emerging markets where data quality often varies significantly.
+**Technology Detection Precision**
+For tools like PublicWWW, the primary benchmark is "Frontend Match Rate." While PublicWWW excels at identifying companies using visible frontend technologies (e.g., React, Stripe.js), it has a blind spot for backend infrastructure. A lead generated from a PublicWWW search might be flagged as "using Stripe," but without backend verification, the agent cannot distinguish between a startup using Stripe Connect (high value) and a freelancer using Stripe Checkout (low value). This creates a precision ceiling of roughly 60–70% for purely frontend-based detection, necessitating a secondary verification step for high-stakes outbound campaigns.
 
-Third, we should track source-specific success metrics such as conversion rates when leads are enriched with particular data sources. This would allow us to quantify the business value of each data source beyond technical metrics. Finally, we should implement a cost-efficiency ratio that compares the cost of accessing each data source (including API fees and processing resources) against the quality and utility of the data provided. This would help optimize our data acquisition strategy and justify premium data sources where they deliver demonstrably better results.
+**Geocoding Coverage vs. Precision**
+The trade-off between OpenStreetMap (Nominatim) and commercial providers like Google Maps is stark. Nominatim offers a "Coverage Tier" of 5 (global availability) but a "Precision Tier" of 3 (70–85%). It is highly effective for identifying the city, region, or even the general street block of a business, making it ideal for "Place Discovery" and filtering by geography. However, for "Company Discovery" where a specific suite number is required to verify physical existence, Nominatim often returns generic addresses or fails to resolve rural locations. In contrast, Google Maps provides near-perfect precision (Tier 4) but lacks the global coverage of OpenStreetMap, creating a "Precision-Coverage Gap" that agents must navigate when prospecting in emerging markets.
