@@ -1792,3 +1792,14 @@ WHAT WAS DONE:
 IMPACT: steward LLM enrichment latency drops from 6.5 s+ (or hard-blocked) to sub-second; workforce agents get ~2 req/s sustained admission instead of 1-in-flight serial pacing.
 
 GATES: fixed the 4 new lint errors the manuscript build script had introduced (scripts/research/build-manuscript.js — intentional-CJS eslint-disable pragma) so the ratchet holds: tsc 191/191, lint 119/119, zero new errors from this change.
+
+## 2026-12-24 (evening) — IFM integration verified end-to-end through the MNEMOSYNE steward + state rebuilt from ledger again
+
+CONTEXT: after wiring IFM K2-Horizon as the primary text provider, prove the real-world fix on the exact path that used to die ("LLM enrichment unavailable"), and re-assert the ledger as the source of truth after discovering the DB state row had been silently reset.
+
+WHAT WAS DONE:
+- STEWARD SMOKE RUN (scripts/test-knowledge-steward.ts 1 0): forced cycle completed ok=true in 26.8s — "[callLLM] Success via IFM K2-Horizon" — 1 doc refreshed (industries/hospitality-travel.md v2→v3, 6 fresh cited sources replacing the stale Dec-2026 section, mode=web-researched). No blocks, no cooldown stalls. This is the path that previously returned {error: 'LLM enrichment unavailable', blocked: true}.
+- STATE DRIFT FOUND: the smoke run's state write exposed that the steward.state row had been reset to engine defaults (cadenceHours 24, docsPerRun 6, totalRuns 0) at some point after the 2026-12-14 authority rebuild — the mutable DB row got clobbered again while the append-only ledger stayed intact (58 runs, 310 docs, +103,341 words, 1,308 sources).
+- REBUILD TOOL PERSISTED (scripts/steward-rebuild-state.ts — previously this recovery was done inline and lost): rebuilds steward.state from runs.jsonl aggregates, restores the approved auto-pilot settings (enabled, 12h cadence, 12 docs/run), computes nextRunAt from the ledger tail, supports --dry-run. Run once now: state = 58 runs / 310 docs / +103,341 words / 1,308 sources / cadence 12h / nextRunAt 2026-12-24T10:55:16Z.
+
+GATES: knowledge doc + ledger + doc-state + two scripts only; tsc/lint ratchets untouched (191/119); the refreshed hospitality-travel doc carries real citations and version bump.
