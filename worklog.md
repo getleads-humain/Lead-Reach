@@ -1775,3 +1775,20 @@ WHAT WAS DONE:
 - DELIVERABLES: docs/research/{LeadReach_OAJDA_Manuscript.docx,.pdf, leadreach-oajda-manuscript.md, figures/}; submission copies in download/.
 
 GATES: docs + scripts only (zero application-code changes); tsc 191/191 and lint 119/119 baselines untouched; uncommitted steward auto-pilot state (runs.jsonl/doc-state/7 region docs/snapshot) intentionally left for the next workforce checkpoint sync.
+
+## 2026-12-24 (later) — IFM K2-Horizon wired in as PRIMARY text LLM provider (ends the Z.AI rate-limit bottleneck)
+
+CONTEXT: user supplied a dedicated IFM platform API key + quickstart for IFM/K2-Horizon-375B-A23B (OpenAI-compatible chat completions at api.ifm.ai). The platform's LLM layer had been limping on the Z.AI flash tier (concurrency = 1, ~1 req/min per key, 3.5s min-interval + 3s cooldown pacing) — the root cause of the MNEMOSYNE steward's "LLM enrichment unavailable" blocked runs.
+
+WHAT WAS DONE:
+- FIRST REQUEST VERIFIED: curl chat-completions round-trip OK (62 ms, reasoning model — chain-of-thought in message.reasoning, clean answer in message.content; reasoning tokens count toward completion tokens).
+- STREAMING FORMAT REVERSE-ENGINEERED: SSE is OpenAI-compatible with K2-Horizon's reasoning deltas on delta.reasoning; low temperature 0.2 verified clean for structured JSON extraction.
+- RATE LIMITS MEASURED EMPIRICALLY: 3 truly-parallel requests 429 the third; 4 serial requests spaced 600 ms all pass → limiter is ~2 admissions per rolling second, not pure concurrency.
+- NEW PROVIDER MODULE src/lib/ifm.ts: Bearer-key client (IFM_API_KEY / IFM_BASE_URL / IFM_MODEL env, no JWT dance), ifmChatCompletion with retry + exponential backoff + host cooldown, ifmStreamChatCompletion typed-event generator, checkIFMHealth, extractIFMContent, admission controls = hand-off semaphore (max 2 in-flight, slot never held during backoff sleep) + 600 ms start pacing, max_tokens floor 2048 (reasoning shares the budget), top_p 0.95.
+- CENTRAL FUNNEL src/lib/llm.ts: callLLM() now tries IFM FIRST for every text task (before the SDK gateway and the JWT path, immune to api.z.ai cooldowns); callLLMStreaming() streams from IFM first with early-failure-only fallback (never re-yields after text started); checkLLMHealth() reports the IFM provider when healthy; GLM flash pair unchanged as automatic fallback + vision path; header policy comment updated (old "lifetime LOCKED to GLM-only" superseded by the user-provided dedicated provider).
+- ENV: key stored only in gitignored .env; .env.example gained documented placeholders (no secret values); leak scan of tracked files clean.
+- VERIFICATION scripts/test-ifm-integration.ts — 7/7 PASS: direct + central health route to K2-Horizon, callLLM text task, callLLMForJSON object parse, streaming text + done, and 3 parallel callLLM all succeed in 1.56 s with ZERO 429s after the pacing fix (retries as safety net only).
+
+IMPACT: steward LLM enrichment latency drops from 6.5 s+ (or hard-blocked) to sub-second; workforce agents get ~2 req/s sustained admission instead of 1-in-flight serial pacing.
+
+GATES: fixed the 4 new lint errors the manuscript build script had introduced (scripts/research/build-manuscript.js — intentional-CJS eslint-disable pragma) so the ratchet holds: tsc 191/191, lint 119/119, zero new errors from this change.

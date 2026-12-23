@@ -1,7 +1,10 @@
 #!/usr/bin/env node
 /* Build the LeadReach OAJDA manuscript .docx from the markdown source.
  * Academic scene (docx skill): TNR/SimSun, pure black, 1.5x spacing, three-line tables,
- * R5 Clean White cover, 3-zone page numbering (cover / roman front / arabic body). */
+ * R5 Clean White cover, 3-zone page numbering (cover / roman front / arabic body).
+ * eslint-disable @typescript-eslint/no-require-imports — intentional CommonJS
+ * build script (matches the other CJS scripts under scripts/). */
+/* eslint-disable @typescript-eslint/no-require-imports */
 const {
   Document, Packer, Paragraph, TextRun, Table, TableRow, TableCell,
   ImageRun, Header, Footer, PageNumber, NumberFormat, SectionType,

@@ -1,22 +1,31 @@
 /**
  * Centralized LLM Utility — LeadReach AI
  *
- * Uses Z.AI's GLM flash models via JWT-authenticated HTTP API.
+ * Provider chain (updated 2026-12-24):
+ *   1. IFM K2-Horizon-375B-A23B — PRIMARY text provider. Dedicated API key
+ *      (IFM_API_KEY), <100 ms latency, no per-key concurrency gate. Every
+ *      callLLM() text task tries this first via src/lib/ifm.ts.
+ *   2. Platform SDK gateway (.z-ai-config → internal-api.z.ai) — no Zhipu
+ *      key required, immune to the public api.z.ai cooldowns.
+ *   3. Z.AI GLM flash models via JWT-authenticated HTTP API:
+ *        - glm-4.7-flash  (GLM primary — fast text/reasoning fallback)
+ *        - glm-4.6v-flash  (GLM secondary fallback + VISION model for any
+ *                           task that needs image understanding / OCR / vision)
  *
- * Model Configuration (LOCKED for lifetime use on this platform):
- *   - glm-4.7-flash   (PRIMARY — fast text/reasoning model, used for all customer-facing text tasks)
- *   - glm-4.6v-flash   (FALLBACK + VISION — multimodal model, used when primary is rate-limited
- *                       AND for any task that requires image understanding / OCR / vision)
- *
- * These two models are the ONLY customer-facing models on the LeadReach platform.
- * Per platform policy, no other model may be invoked from any user-facing code path.
+ * The GLM flash pair remains the vision path (K2-Horizon is text-only) and
+ * the automatic fallback when IFM is unavailable. Routing IFM first is what
+ * ended the "LLM enrichment unavailable" stalls in the MNEMOSYNE knowledge
+ * steward — the Z.AI flash tier enforces concurrency = 1 / ~1 req per minute.
  *
  * IMPORTANT DESIGN NOTES:
  * 1. Z.AI requires JWT authentication. The API key format is
- *    `{id}.{secret}`, converted to a JWT token by zhipu-jwt.ts.
+ *    `{id}.{secret}`, converted to a JWT token by zhipu-jwt.ts. IFM uses a
+ *    plain Bearer key read from IFM_API_KEY.
  * 2. GLM flash models use the `thinking` parameter. With
  *    `thinking: {type: "enabled", budget_tokens: N}`, the model separates
  *    reasoning (in `reasoning_content`) from the clean answer (in `content`).
+ *    K2-Horizon does this natively: reasoning in `message.reasoning`, answer
+ *    in `message.content`.
  * 3. We use `thinking: enabled` with a budget to get clean, structured
  *    output in the `content` field while still benefiting from the model's
  *    reasoning capability.
@@ -24,6 +33,7 @@
 
 import { getZhipuToken, getZhipuApiBase, isZhipuConfigured, refreshToken } from './zhipu-jwt';
 import { fetchIPv4, withRateLimit, markHostRateLimited, isInRateLimitCooldown, getRateLimitCooldownRemaining, exponentialBackoff } from './network-helpers';
+import { isIFMConfigured, ifmChatCompletion, extractIFMContent, ifmStreamChatCompletion, checkIFMHealth } from './ifm';
 
 // ============================================================
 // Model Definitions — LOCKED to {glm-4.7-flash; glm-4.6v-flash}
@@ -450,6 +460,17 @@ export async function checkLLMHealth(): Promise<{
   error?: string;
 }> {
   const start = Date.now();
+
+  // Primary provider first: IFM K2-Horizon (when configured). When it is
+  // healthy we are serving from it, so report it directly. When it is down
+  // we still probe the GLM fallback chain below so the endpoint reflects
+  // the real serving state rather than a single provider's outage.
+  if (isIFMConfigured()) {
+    const ifm = await checkIFMHealth();
+    if (ifm.ok) return ifm;
+    console.warn(`[checkLLMHealth] IFM primary unhealthy: ${ifm.error || 'unknown error'}`);
+  }
+
   try {
     if (!isZhipuConfigured()) {
       return {
@@ -627,6 +648,36 @@ export async function callLLM(options: LLMCallOptions): Promise<string | null> {
     useFallback = true,
     thinkingBudget = 'standard',
   } = options;
+
+  // ─── IFM K2-HORIZON (PRIMARY TEXT PATH) ─────────────────────────
+  // Dedicated provider without the Z.AI per-key concurrency gate. Tried
+  // before EVERY Z.AI path (including the SDK gateway) because it is both
+  // faster and immune to the api.z.ai rate-limit cooldowns — this is the
+  // path that unblocked the MNEMOSYNE steward's LLM enrichment. On failure
+  // we fall through to the unchanged provider chain below.
+  if (isIFMConfigured()) {
+    try {
+      const ifmCompletion = await ifmChatCompletion({
+        messages: [
+          { role: 'system', content: systemPrompt },
+          { role: 'user', content: userMessage },
+        ],
+        temperature,
+        max_tokens: maxTokens,
+      });
+      if (ifmCompletion) {
+        const ifmContent = extractIFMContent(ifmCompletion);
+        if (ifmContent.trim() && !isHtmlContent(ifmContent)) {
+          console.log('[callLLM] Success via IFM K2-Horizon');
+          return ifmContent;
+        }
+      }
+    } catch (ifmErr) {
+      const imsg = ifmErr instanceof Error ? ifmErr.message : String(ifmErr);
+      console.warn(`[callLLM] IFM K2-Horizon path threw (${imsg.slice(0, 100)}) — falling back to Z.AI paths`);
+    }
+    console.warn('[callLLM] IFM K2-Horizon unavailable — falling back to Z.AI paths');
+  }
 
   // ─── SDK PLATFORM GATEWAY HELPER ─────────────────────────────
   // The platform gateway (.z-ai-config → internal-api.z.ai) works even
@@ -869,6 +920,48 @@ export async function* callLLMStreaming(
   const model = options?.model || MODEL_PRIMARY;
   const budget = THINKING_BUDGETS[options?.thinkingBudget || 'standard'];
   const effectiveMaxTokens = Math.max(options?.maxTokens || 4096, budget + 500);
+
+  // ─── IFM K2-HORIZON STREAMING (PRIMARY TEXT PATH) ───────────────
+  // Stream from IFM first when configured. Only fall back to the Z.AI path
+  // when IFM fails BEFORE any text was yielded — a mid-stream fallback
+  // would duplicate output for the consumer.
+  if (isIFMConfigured()) {
+    let yieldedText = false;
+    let ifmFailedEarly = false;
+    try {
+      for await (const ev of ifmStreamChatCompletion({
+        messages,
+        temperature: options?.temperature ?? 0.3,
+        max_tokens: options?.maxTokens ?? 4096,
+      })) {
+        if (ev.type === 'error') {
+          if (!yieldedText) {
+            console.warn(`[callLLMStreaming] IFM failed before first token (${(ev.error || '').slice(0, 120)}) — falling back to Z.AI`);
+            ifmFailedEarly = true;
+            break;
+          }
+          yield { type: 'error', error: ev.error };
+          return;
+        }
+        if (ev.type === 'text_delta' && ev.text) yieldedText = true;
+        yield ev;
+      }
+    } catch (ifmErr) {
+      const imsg = ifmErr instanceof Error ? ifmErr.message : String(ifmErr);
+      console.warn(`[callLLMStreaming] IFM path threw (${imsg.slice(0, 120)}) — falling back to Z.AI`);
+      ifmFailedEarly = !yieldedText;
+    }
+    if (yieldedText) {
+      // IFM stream finished — emit done for parity with Z.AI consumers.
+      yield { type: 'done', stopReason: 'stop' };
+      return;
+    }
+    if (!ifmFailedEarly) {
+      // IFM ended without error and without text (empty response) — fall
+      // through to the Z.AI path below.
+      console.warn('[callLLMStreaming] IFM stream produced no text — falling back to Z.AI');
+    }
+  }
 
   if (!isZhipuConfigured()) {
     yield { type: 'error', error: 'Z.AI API key not configured' };
