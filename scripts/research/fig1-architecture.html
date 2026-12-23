@@ -1,0 +1,86 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  :root { --text: #111827; --text-sub: #6B7280; --border: #E5E7EB; --connector: #94A3B8; }
+  body { font-family: 'Segoe UI', -apple-system, BlinkMacSystemFont, Arial, sans-serif;
+         background: #FFFFFF; color: var(--text); -webkit-font-smoothing: antialiased; }
+  #root { width: 880px; margin: 0 auto; padding: 36px 34px; }
+
+  .flow-title { font-size: 21px; font-weight: 700; text-align: center; }
+  .flow-subtitle { font-size: 12.5px; color: var(--text-sub); text-align: center;
+                   margin-top: 5px; margin-bottom: 26px; }
+
+  .layer { background: #F8FAFC; border-radius: 10px; padding: 12px 16px 14px; }
+  .layer-title { font-size: 18.5px; font-weight: 700; padding: 8px 14px; border-radius: 7px;
+                 margin-bottom: 9px; }
+  .layer-title .tech { font-size: 12.5px; font-weight: 500; color: #475569; margin-left: 8px; }
+  .layer-line { font-size: 14px; color: #374151; padding: 5px 12px 5px 16px; line-height: 1.5;
+                border-left: 3px solid #CBD5E1; margin: 5px 0; }
+  .layer-line b { color: #1E3048; font-weight: 600; }
+  .arrow { text-align: center; color: var(--connector); font-size: 21px; margin: 5px 0; line-height: 1; }
+
+  /* Same-hue blue-gray progression (Scheme B, 6 layers) */
+  .l1 .layer-title { background: #F8FAFC; color: #334155; border-left: 4px solid #94A3B8; }
+  .l2 .layer-title { background: #F1F5F9; color: #334155; border-left: 4px solid #7B8FA3; }
+  .l3 .layer-title { background: #E8EDF3; color: #2D4156; border-left: 4px solid #6B809A; }
+  .l4 .layer-title { background: #E2E8F0; color: #283C52; border-left: 4px solid #5B7590; }
+  .l5 .layer-title { background: #DAE1EB; color: #23364D; border-left: 4px solid #4B6A87; }
+  .l6 .layer-title { background: #D2DAE5; color: #1E3048; border-left: 4px solid #3B5F7D; }
+
+  .foot { margin-top: 20px; text-align: center; font-size: 11.5px; color: #9CA3AF; }
+</style>
+</head>
+<body>
+<div id="root">
+  <div class="flow-title">LeadReach AI Platform Architecture</div>
+  <div class="flow-subtitle">Six-layer production architecture &mdash; verified counts, December 2026</div>
+
+  <div class="layer l1">
+    <div class="layer-title">Presentation Layer <span class="tech">Next.js 16.5 &middot; React 19 &middot; Tailwind 4 &middot; shadcn/Radix</span></div>
+    <div class="layer-line"><b>40 UI pages</b> &mdash; marketing, pricing, auth, onboarding, docs</div>
+    <div class="layer-line"><b>Platform workspace</b> (21 feature views) &middot; Knowledge Base Admin &middot; admin console</div>
+  </div>
+  <div class="arrow">&#8595;</div>
+
+  <div class="layer l2">
+    <div class="layer-title">API Layer <span class="tech">234 route handlers &middot; SSE streaming</span></div>
+    <div class="layer-line">leads (20) &middot; lifecycle (19) &middot; workforce (14) &middot; vellum (13) &middot; agents (12) &middot; knowledge (10) &middot; campaigns (10)</div>
+    <div class="layer-line"><b>30+ AI-augmented endpoints</b> &middot; src/proxy.ts middleware (auth, sessions, security headers)</div>
+  </div>
+  <div class="arrow">&#8595;</div>
+
+  <div class="layer l3">
+    <div class="layer-title">Domain Services <span class="tech">src/lib &mdash; 22 modules</span></div>
+    <div class="layer-line"><b>agent-executor</b> &middot; agentic-system (SOP engine, MoE router, safety) &middot; lifecycle OS</div>
+    <div class="layer-line">prospect discovery &middot; enrichment &middot; billing &middot; connectors &middot; OpenMausBot bridges</div>
+  </div>
+  <div class="arrow">&#8595;</div>
+
+  <div class="layer l4">
+    <div class="layer-title">Agent Runtimes <span class="tech">always-on autonomous execution</span></div>
+    <div class="layer-line"><b>8-agent lead pipeline</b> (Atlas &rarr; Chronicler) &middot; separate-process pipeline worker</div>
+    <div class="layer-line"><b>15-agent AI Workforce</b> + 24/7 ops loop (one job / 4 min) &middot; Vellum Core (memory graph, MCP)</div>
+    <div class="layer-line"><b>17+ channel bridge</b> &middot; glm-4.7-flash / glm-4.6v-flash fallback &middot; 429 backoff</div>
+  </div>
+  <div class="arrow">&#8595;</div>
+
+  <div class="layer l5">
+    <div class="layer-title">Knowledge Subsystem <span class="tech">self-renewing domain memory</span></div>
+    <div class="layer-line"><b>291 docs</b> &middot; 22 categories &middot; 188 sub-categories &middot; ~1.46M words</div>
+    <div class="layer-line"><b>Hybrid retrieval</b> 0.4&middot;BM25 + 0.6&middot;cosine (embedding-3, 2048-d) &middot; <b>MNEMOSYNE steward</b> &middot; ledger</div>
+  </div>
+  <div class="arrow">&#8595;</div>
+
+  <div class="layer l6">
+    <div class="layer-title">Persistence &amp; External Services</div>
+    <div class="layer-line"><b>Prisma 6</b> &middot; 71 models &middot; SQLite (primary) + Supabase Postgres &middot; Stripe billing</div>
+    <div class="layer-line">Vendored OpenMausBot (Apache-2.0) &middot; crawl4ai service &middot; CI ratchets, evals, CodeQL</div>
+  </div>
+
+  <div class="foot">TypeScript codebase &middot; 823 commits &middot; 113 operational scripts &middot; 4 CI workflows</div>
+</div>
+</body>
+</html>

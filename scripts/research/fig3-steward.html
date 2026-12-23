@@ -1,0 +1,100 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  :root { --text: #111827; --text-sub: #6B7280; --border: #E5E7EB; --connector: #94A3B8; }
+  body { font-family: 'Segoe UI', -apple-system, BlinkMacSystemFont, Arial, sans-serif;
+         background: #FFFFFF; color: var(--text); -webkit-font-smoothing: antialiased; }
+  #root { width: 860px; margin: 0 auto; padding: 26px 30px; }
+
+  .flow-title { font-size: 20px; font-weight: 700; text-align: center; }
+  .flow-subtitle { font-size: 12.5px; color: var(--text-sub); text-align: center;
+                   margin-top: 5px; margin-bottom: 18px; }
+
+  .phase-group { background: #F8FAFC; border-radius: 10px; padding: 11px 16px 13px; }
+  .phase-title { font-size: 16.5px; font-weight: 700; padding: 8px 14px; border-radius: 7px; margin-bottom: 10px; }
+  .phase-steps { display: flex; flex-direction: column; gap: 7px; padding-left: 8px; }
+  .phase-step { font-size: 14px; color: var(--text); padding: 7px 12px; background: white;
+                border-radius: 6px; border: 1px solid var(--border); line-height: 1.5; }
+  .phase-step .step-num { display: inline-block; width: 22px; height: 22px; line-height: 22px;
+                          text-align: center; border-radius: 50%; font-size: 12px; font-weight: 600; margin-right: 8px; }
+  .phase-step b { font-weight: 600; color: #1E3048; }
+  .arrow { text-align: center; color: var(--connector); font-size: 21px; margin: 4px 0; line-height: 1; }
+  .code { font-family: 'Consolas', 'Courier New', monospace; font-size: 12.5px; background: #F1F5F9;
+          border-radius: 4px; padding: 1px 6px; }
+
+  /* Scheme B: neutral gray base + blue accent progression (5 phases) */
+  .phase-1 .phase-title { background: #F8FAFC; color: #334155; border-left: 4px solid #94A3B8; }
+  .phase-1 .step-num { background: #F1F5F9; color: #475569; }
+  .phase-2 .phase-title { background: #F1F5F9; color: #334155; border-left: 4px solid #7B8FA3; }
+  .phase-2 .step-num { background: #E2E8F0; color: #475569; }
+  .phase-3 .phase-title { background: #E8EDF3; color: #2D4156; border-left: 4px solid #6B809A; }
+  .phase-3 .step-num { background: #DBEAFE; color: #2D4156; }
+  .phase-4 .phase-title { background: #E2E8F0; color: #283C52; border-left: 4px solid #5B7590; }
+  .phase-4 .step-num { background: #D0D9E4; color: #283C52; }
+  .phase-5 .phase-title { background: #DAE1EB; color: #23364D; border-left: 4px solid #4B6A87; }
+  .phase-5 .step-num { background: #C7D2E0; color: #23364D; }
+
+  .foot { margin-top: 14px; text-align: center; font-size: 11px; color: #9CA3AF; }
+</style>
+</head>
+<body>
+<div id="root">
+  <div class="flow-title">MNEMOSYNE Knowledge Stewardship Cycle</div>
+  <div class="flow-subtitle">One autonomous cycle of the self-renewing knowledge engine &middot; 12&ndash;24 h cadence &middot; 1&ndash;12 documents per run</div>
+
+  <div class="phase-group phase-1">
+    <div class="phase-title">Phase 1 &mdash; Selection: score the corpus</div>
+    <div class="phase-steps">
+      <div class="phase-step"><span class="step-num">1</span>Enumerate eligible <b>.md</b> docs (ledger artifacts, gap reports, self excluded)</div>
+      <div class="phase-step"><span class="step-num">2</span><span class="code">score = min(staleness, 365) + gradePenalty + priority/10 &minus; recencyPenalty</span></div>
+      <div class="phase-step"><span class="step-num">3</span>Sort descending &middot; 2&times; over-selection &middot; hard cap <b>12 documents</b> per run</div>
+    </div>
+  </div>
+  <div class="arrow">&#8595;</div>
+
+  <div class="phase-group phase-2">
+    <div class="phase-title">Phase 2 &mdash; Research: live web evidence</div>
+    <div class="phase-steps">
+      <div class="phase-step"><span class="step-num">4</span>Two-query ladder per document (trends &amp; statistics / latest developments)</div>
+      <div class="phase-step"><span class="step-num">5</span>Multi-engine fallback: Z.AI web search &rarr; direct DuckDuckGo search</div>
+      <div class="phase-step"><span class="step-num">6</span><b>Degraded mode:</b> LLM-only refresh, zero sources, when quota is exhausted</div>
+    </div>
+  </div>
+  <div class="arrow">&#8595;</div>
+
+  <div class="phase-group phase-3">
+    <div class="phase-title">Phase 3 &mdash; Enrichment: deepen, do not bloat</div>
+    <div class="phase-steps">
+      <div class="phase-step"><span class="step-num">7</span>LLM output contract: dated, source-cited bullets + a Deep Dive section</div>
+      <div class="phase-step"><span class="step-num">8</span><b>Replace</b> (not append) the previous Latest Developments section</div>
+      <div class="phase-step"><span class="step-num">9</span>Frontmatter: version +1, freshness dates, steward stamp</div>
+    </div>
+  </div>
+  <div class="arrow">&#8595;</div>
+
+  <div class="phase-group phase-4">
+    <div class="phase-title">Phase 4 &mdash; Gap authoring: complete the taxonomy</div>
+    <div class="phase-steps">
+      <div class="phase-step"><span class="step-num">10</span>Baseline catalog scan &mdash; 95 expected industry / region / playbook dimensions</div>
+      <div class="phase-step"><span class="step-num">11</span>Emptiness scan across 19 categories &times; 188 sub-categories</div>
+      <div class="phase-step"><span class="step-num">12</span>Author new research-backed documents (900&ndash;1,600 words, collision-guarded)</div>
+    </div>
+  </div>
+  <div class="arrow">&#8595;</div>
+
+  <div class="phase-group phase-5">
+    <div class="phase-title">Phase 5 &mdash; Persist &amp; reindex</div>
+    <div class="phase-steps">
+      <div class="phase-step"><span class="step-num">13</span>Append measured deltas to the append-only <b>runs.jsonl</b> ledger</div>
+      <div class="phase-step"><span class="step-num">14</span>Update the doc-state fairness map (refresh count, cumulative delta)</div>
+      <div class="phase-step"><span class="step-num">15</span>Rebuild BM25 index + embeddings &middot; schedule next cycle (12&ndash;24 h)</div>
+    </div>
+  </div>
+
+  <div class="foot">56 recorded cycles &middot; 303 document updates &middot; +103,863 net words &middot; 1,266 fresh sources</div>
+</div>
+</body>
+</html>

@@ -1,0 +1,198 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body { background: #FFFFFF; font-family: 'Segoe UI', -apple-system, BlinkMacSystemFont, Arial, sans-serif; }
+  #mindmap { padding: 48px; display: inline-block; position: relative; }
+  #mindmap > svg.lines { position: absolute; top: 0; left: 0; width: 100%; height: 100%;
+    pointer-events: none; z-index: 0; }
+
+  .title-wrap { text-align: center; margin-bottom: 26px; }
+  .map-title { font-size: 20px; font-weight: 700; color: #1E293B; }
+  .map-subtitle { font-size: 12px; color: #64748B; margin-top: 4px; }
+
+  #mindmap[data-intent="technical"] .root-node {
+    background: linear-gradient(135deg, #334155, #475569);
+    box-shadow: 0 4px 12px rgba(51,65,85,0.25);
+  }
+  .root-node { color: white; font-size: 17.5px; font-weight: 700; padding: 16px 22px;
+    border-radius: 12px; white-space: nowrap; flex-shrink: 0; align-self: center;
+    text-align: center; line-height: 1.5; }
+  .root-node .sub { display: block; font-size: 11.5px; font-weight: 500; color: #CBD5E1; }
+
+  .tree { display: flex; align-items: center; gap: 0; position: relative; }
+  .branches { display: flex; flex-direction: column; gap: 22px; margin-left: 64px; }
+  .branch, .sub-branch { display: flex; align-items: center; gap: 0; }
+  .branch-node { font-size: 14.5px; font-weight: 600; padding: 8px 16px; border-radius: 8px;
+    white-space: nowrap; flex-shrink: 0; border: 2px solid; }
+  .children { display: flex; flex-direction: column; gap: 7px; margin-left: 52px;
+    align-items: flex-start; padding-left: 16px; }
+  .leaf { font-size: 14px; font-weight: 500; color: #334155; padding: 4px 11px; background: #FAFAFA;
+    border-radius: 12px; border: 1px solid #E5E7EB; white-space: nowrap; line-height: 1.5; }
+  .leaf-desc { font-size: 12px; color: #94A3B8; font-weight: 400; margin-left: 6px; }
+  .leaf-desc::before { content: '— '; color: #CBD5E1; }
+
+  .c-blue   { background: #EFF6FF; border-color: #3B82F6; color: #1E40AF; }
+  .c-cyan   { background: #ECFEFF; border-color: #06B6D4; color: #155E75; }
+  .c-teal   { background: #F0FDFA; border-color: #14B8A6; color: #134E4A; }
+  .c-purple { background: #F5F3FF; border-color: #8B5CF6; color: #5B21B6; }
+</style>
+</head>
+<body>
+<div id="mindmap" data-intent="technical">
+  <div class="title-wrap">
+    <div class="map-title">The LeadReach AI Workforce</div>
+    <div class="map-subtitle">15 always-on agents in four departments &middot; all at health score 100/100 (2026-12-23)</div>
+  </div>
+  <div class="tree">
+    <div class="root-node">LeadReach AI<span class="sub">15 autonomous agents</span><span class="sub">24/7 ops loop</span></div>
+    <div class="branches">
+
+      <div class="branch">
+        <div class="branch-node c-blue">Executive (2)</div>
+        <div class="children">
+          <div class="leaf">PROMETHEUS<span class="leaf-desc">CEO agent</span></div>
+          <div class="leaf">KRONOS<span class="leaf-desc">orchestrator &amp; state</span></div>
+        </div>
+      </div>
+
+      <div class="branch">
+        <div class="branch-node c-cyan">Growth (4)</div>
+        <div class="children">
+          <div class="leaf">Market Strategist<span class="leaf-desc">intel &amp; ICP</span></div>
+          <div class="leaf">Content Architect<span class="leaf-desc">creative direction</span></div>
+          <div class="leaf">Media Buyer<span class="leaf-desc">performance marketing</span></div>
+          <div class="leaf">Sales Engine<span class="leaf-desc">outbound sales</span></div>
+        </div>
+      </div>
+
+      <div class="branch">
+        <div class="branch-node c-purple">Technology (6)</div>
+        <div class="children">
+          <div class="leaf">Core Architect<span class="leaf-desc">architecture</span></div>
+          <div class="leaf">Feature Developer<span class="leaf-desc">build &amp; refactor</span></div>
+          <div class="leaf">QA Tester<span class="leaf-desc">automated testing</span></div>
+          <div class="leaf">DevOps Automator<span class="leaf-desc">CI/CD &amp; deploy</span></div>
+          <div class="leaf">Cyber Guardian<span class="leaf-desc">Cyber-SRE</span></div>
+          <div class="leaf">MNEMOSYNE<span class="leaf-desc">knowledge steward</span></div>
+        </div>
+      </div>
+
+      <div class="branch">
+        <div class="branch-node c-teal">Operations (3)</div>
+        <div class="children">
+          <div class="leaf">CFO Ledger<span class="leaf-desc">unit economics</span></div>
+          <div class="leaf">Compliance Legal<span class="leaf-desc">regulatory</span></div>
+          <div class="leaf">Synthetic HR<span class="leaf-desc">system hygiene</span></div>
+        </div>
+      </div>
+
+    </div>
+  </div>
+</div>
+<script>
+function drawAllLines() {
+  const map = document.getElementById('mindmap');
+  if (!map) { console.error('no #mindmap'); return; }
+  const cRect = map.getBoundingClientRect();
+  const old = map.querySelector('svg.lines');
+  if (old) old.remove();
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  svg.classList.add('lines');
+  svg.setAttribute('width', cRect.width);
+  svg.setAttribute('height', cRect.height);
+  svg.style.cssText = 'position:absolute;top:0;left:0;pointer-events:none;z-index:1;';
+  let lineCount = 0;
+  function rel(el) {
+    const r = el.getBoundingClientRect();
+    return { cx: r.left - cRect.left + r.width/2, cy: r.top - cRect.top + r.height/2,
+             left: r.left - cRect.left, right: r.right - cRect.left };
+  }
+  function drawLine(x1, y1, x2, y2, color, width) {
+    const l = document.createElementNS('http://www.w3.org/2000/svg', 'line');
+    l.setAttribute('x1', Math.round(x1)); l.setAttribute('y1', Math.round(y1));
+    l.setAttribute('x2', Math.round(x2)); l.setAttribute('y2', Math.round(y2));
+    l.setAttribute('stroke', color); l.setAttribute('stroke-width', width);
+    l.setAttribute('stroke-linecap', 'round');
+    svg.appendChild(l); lineCount++;
+  }
+  const lineStyles = [
+    { color: '#64748B', width: 2.5 }, { color: '#94A3B8', width: 2 },
+    { color: '#A8B4C2', width: 1.5 },
+  ];
+  function getLineStyle(bc, depth) {
+    const s = lineStyles[Math.min(depth, lineStyles.length - 1)];
+    return { color: s.color, width: s.width };
+  }
+  function connect(parentEl, childEls, color, width, dir) {
+    if (!childEls.length) return;
+    const p = rel(parentEl);
+    const startX = dir === 'left' ? p.left : p.right;
+    const startY = p.cy;
+    if (childEls.length === 1) {
+      const c = rel(childEls[0]);
+      const endX = dir === 'left' ? c.right : c.left;
+      const midY = Math.round((startY + c.cy) / 2);
+      drawLine(startX, midY, endX, midY, color, width);
+      return;
+    }
+    let closestEdge;
+    if (dir === 'left') closestEdge = Math.max(...childEls.map(ch => rel(ch).right));
+    else closestEdge = Math.min(...childEls.map(ch => rel(ch).left));
+    const childClearance = 16;
+    const midpoint = startX + (closestEdge - startX) / 2;
+    const midFromChild = dir === 'left' ? closestEdge + childClearance : closestEdge - childClearance;
+    const midX = dir === 'left' ? Math.min(midpoint, midFromChild) : Math.max(midpoint, midFromChild);
+    drawLine(startX, startY, midX, startY, color, width);
+    const allCYs = childEls.map(ch => rel(ch).cy);
+    const minY = Math.min(startY, ...allCYs);
+    const maxY = Math.max(startY, ...allCYs);
+    drawLine(midX, minY, midX, maxY, color, width);
+    childEls.forEach(ch => {
+      const c = rel(ch);
+      const endX = dir === 'left' ? c.right : c.left;
+      drawLine(midX, c.cy, endX, c.cy, color, width);
+    });
+  }
+  const NODE_SEL = '.branch-node, .sub-node, .leaf, .deep-node';
+  const CONTAINER_SEL = ':scope > .children, :scope > .leaf-group, :scope > .deep-group';
+  function processChildren(parentNodeEl, containerEl, branchColor, depth, dir) {
+    if (!containerEl) return;
+    const childNodeEls = [];
+    for (const wrapper of containerEl.children) {
+      const nodeEl = wrapper.matches?.(NODE_SEL) ? wrapper : wrapper.querySelector(NODE_SEL);
+      if (nodeEl) childNodeEls.push(nodeEl);
+    }
+    if (!childNodeEls.length) return;
+    const style = getLineStyle(branchColor, depth);
+    connect(parentNodeEl, childNodeEls, style.color, style.width, dir);
+    for (const wrapper of containerEl.children) {
+      const nodeEl = wrapper.matches?.(NODE_SEL) ? wrapper : wrapper.querySelector(NODE_SEL);
+      if (!nodeEl) continue;
+      wrapper.querySelectorAll(CONTAINER_SEL).forEach(nc =>
+        processChildren(nodeEl, nc, branchColor, depth + 1, dir));
+    }
+  }
+  const rootNode = map.querySelector('.root-node');
+  if (!rootNode) { console.error('no .root-node'); return; }
+  const branches = map.querySelectorAll('.branches > .branch');
+  const branchNodes = [];
+  branches.forEach(branch => {
+    const bNode = branch.querySelector('.branch-node');
+    if (bNode) branchNodes.push(bNode);
+  });
+  if (branchNodes.length) connect(rootNode, branchNodes, lineStyles[0].color, lineStyles[0].width, 'right');
+  branches.forEach(branch => {
+    const bNode = branch.querySelector('.branch-node');
+    if (!bNode) return;
+    processChildren(bNode, branch.querySelector(':scope > .children'), null, 1, 'right');
+  });
+  map.insertBefore(svg, map.firstChild);
+  console.log('drew ' + lineCount + ' lines');
+}
+window.addEventListener('load', () => setTimeout(drawAllLines, 300));
+</script>
+</body>
+</html>
