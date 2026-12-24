@@ -1,0 +1,83 @@
+{
+  "using": [
+    "urn:ietf:params:jmap:core",
+    "urn:ietf:params:jmap:mail",
+    "urn:ietf:params:jmap:submission"
+  ],
+  "methodCalls": [
+    [
+      "Email/set",
+      {
+        "accountId": "$ACCOUNT_ID",
+        "create": {
+          "d1": {
+            "mailboxIds": {
+              "$SENT_MAILBOX_ID": true
+            },
+            "from": [
+              {
+                "email": "$INBOX"
+              }
+            ],
+            "to": [
+              {
+                "email": "$REPLY_TO"
+              }
+            ],
+            "subject": "$REPLY_SUBJECT",
+            "inReplyTo": [
+              "$REPLY_MESSAGE_ID"
+            ],
+            "references": [
+              "$REPLY_MESSAGE_ID"
+            ],
+            "textBody": [
+              {
+                "partId": "b",
+                "type": "text/plain"
+              }
+            ],
+            "bodyValues": {
+              "b": {
+                "value": "$BODY"
+              }
+            },
+            "keywords": {
+              "$draft": true,
+              "$seen": true
+            }
+          }
+        }
+      },
+      "c0"
+    ],
+    [
+      "EmailSubmission/set",
+      {
+        "accountId": "$ACCOUNT_ID",
+        "onSuccessUpdateEmail": {
+          "#s1": {
+            "keywords/$draft": null,
+            "keywords/$sent": true
+          }
+        },
+        "create": {
+          "s1": {
+            "emailId": "#d1",
+            "envelope": {
+              "mailFrom": {
+                "email": "$INBOX"
+              },
+              "rcptTo": [
+                {
+                  "email": "$REPLY_TO"
+                }
+              ]
+            }
+          }
+        }
+      },
+      "c1"
+    ]
+  ]
+}

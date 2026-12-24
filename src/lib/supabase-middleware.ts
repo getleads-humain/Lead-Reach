@@ -121,6 +121,7 @@ export async function updateSession(request: NextRequest) {
     '/api/knowledge/',                  // Knowledge base API (stats, list, search, doc, gap-report — preview-accessible)
     '/api/workforce',                   // Workforce agents API (list, health, agent detail, chat, tasks, sessions, documents)
     '/api/tokens',                      // Platform token registry (list, create, scan, update)
+    '/api/atomicmail/',                 // Per-agent Atomic Mail inboxes (status open; provision/send/inbox enforce their own Bearer key inside the handler)
     // Machine-to-machine lifecycle endpoints — they enforce their own Bearer
     // key (LIFECYCLE_INGEST_KEY / CRON_SECRET) inside the route handler.
     '/api/lifecycle/product-events',    // Product usage ingestion (Activate) — Bearer key required cross-origin

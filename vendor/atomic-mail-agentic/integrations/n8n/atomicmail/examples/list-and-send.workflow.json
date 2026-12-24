@@ -1,0 +1,67 @@
+{
+  "name": "List and send",
+  "nodes": [
+    {
+      "parameters": {},
+      "id": "fdf9137a-c0ba-4e63-859c-a02ec780f5ee",
+      "name": "When clicking 'Execute workflow'",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [0, 0]
+    },
+    {
+      "parameters": {
+        "resource": "inbox",
+        "operation": "list",
+        "accountId": "default"
+      },
+      "id": "8dd471f7-cb05-4ce5-9007-31420c915f34",
+      "name": "List inbox messages",
+      "type": "@atomicmail/n8n-nodes-atomicmail.atomicMail",
+      "typeVersion": 1,
+      "position": [220, 0]
+    },
+    {
+      "parameters": {
+        "resource": "email",
+        "operation": "send",
+        "accountId": "default",
+        "to": "alex.v@atomicmail.cc",
+        "subject": "Hello from n8n!",
+        "body": "How are you"
+      },
+      "id": "54a094a4-d080-4d47-919c-9e6b59f6c53f",
+      "name": "Send an email",
+      "type": "@atomicmail/n8n-nodes-atomicmail.atomicMail",
+      "typeVersion": 1,
+      "position": [440, 0]
+    }
+  ],
+  "connections": {
+    "When clicking 'Execute workflow'": {
+      "main": [
+        [
+          {
+            "node": "List inbox messages",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "List inbox messages": {
+      "main": [
+        [
+          {
+            "node": "Send an email",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  }
+}

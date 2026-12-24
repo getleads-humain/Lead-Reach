@@ -108,6 +108,12 @@ export interface SendEmailResult {
   trackingPixelUrl: string;
   trackingWebhookUrl: string;
   timestamp: string;
+  /** Present when the Atomic Mail provider delivered the message over JMAP. */
+  provider?: 'atomicmail';
+  /** The dedicated agent inbox the mail went out from. */
+  providerFrom?: string;
+  providerEmailId?: string;
+  providerSubmissionId?: string;
 }
 
 export interface EmailAnalytics {
@@ -167,7 +173,15 @@ export interface LeadSequenceEnrollment {
 // ============================================================
 
 const TRACKING_BASE_URL = process.env.NEXT_PUBLIC_APP_URL || 'https://app.leadreach.ai';
-const EMAIL_PROVIDER = process.env.EMAIL_PROVIDER || 'resend'; // 'resend' | 'sendgrid'
+const EMAIL_PROVIDER = process.env.EMAIL_PROVIDER || 'resend'; // 'resend' | 'sendgrid' | 'atomicmail'
+
+/**
+ * When EMAIL_PROVIDER=atomicmail, outbound mail is delivered through the
+ * workforce agents' dedicated @atomicmail.ai inboxes (one account per agent
+ * = one independent rate-limit bucket per agent). Default sender is the
+ * sales-engine inbox unless params.metadata.atomicmailAgent names another.
+ */
+const ATOMICMAIL_DEFAULT_AGENT = process.env.ATOMICMAIL_DEFAULT_AGENT || 'sales-engine';
 
 const FALLBACK_TEMPLATES: EmailTemplate[] = [
   {
@@ -672,6 +686,47 @@ export async function sendEmail(params: SendEmailParams): Promise<SendEmailResul
     console.warn('[EmailEngine] sendEmail DB write failed:', error);
   }
 
+  // Provider delivery: Atomic Mail = real JMAP send from a workforce agent's
+  // dedicated inbox (per-account quota, never shared). Other providers keep
+  // the historical DB-only behavior until their keys are configured.
+  let providerDelivery: {
+    provider: 'atomicmail';
+    from: string;
+    jmapEmailId: string;
+    submissionId: string;
+  } | null = null;
+
+  if (EMAIL_PROVIDER === 'atomicmail') {
+    try {
+      const { getClient } = await import('@/lib/atomicmail/client');
+      const { AGENT_MAILBOX_MAP } = await import('@/lib/atomicmail/agents');
+      const requestedAgent =
+        typeof params.metadata?.atomicmailAgent === 'string'
+          ? (params.metadata.atomicmailAgent as string)
+          : ATOMICMAIL_DEFAULT_AGENT;
+      const slug = AGENT_MAILBOX_MAP[requestedAgent] ? requestedAgent : ATOMICMAIL_DEFAULT_AGENT;
+      const client = await getClient(slug);
+      const delivered = await client.sendEmail({
+        to: [{ email: params.to }],
+        subject: params.subject,
+        textBody: processedBody,
+        htmlBody: params.htmlBody ?? htmlWithPixel,
+        ...(params.replyTo ? { replyToEmail: params.replyTo } : {}),
+      });
+      providerDelivery = {
+        provider: 'atomicmail',
+        from: delivered.from,
+        jmapEmailId: delivered.emailId,
+        submissionId: delivered.submissionId,
+      };
+    } catch (error) {
+      console.warn(
+        '[EmailEngine] Atomic Mail delivery failed (message NOT delivered, DB record kept as sent-with-error):',
+        error instanceof Error ? error.message : error,
+      );
+    }
+  }
+
   // TODO: When email provider (Resend/SendGrid) is configured, send the actual email here:
   // if (EMAIL_PROVIDER === 'resend') {
   //   const { Resend } = await import('resend');
@@ -687,6 +742,14 @@ export async function sendEmail(params: SendEmailParams): Promise<SendEmailResul
     trackingPixelUrl,
     trackingWebhookUrl,
     timestamp: now,
+    ...(providerDelivery
+      ? {
+          provider: providerDelivery.provider,
+          providerFrom: providerDelivery.from,
+          providerEmailId: providerDelivery.jmapEmailId,
+          providerSubmissionId: providerDelivery.submissionId,
+        }
+      : {}),
   };
 }
 
