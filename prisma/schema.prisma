@@ -2140,6 +2140,25 @@ model CachedEmail {
   @@index([mailboxSlug, seen])
 }
 
+// Encrypted backup of each agent's Atomic Mail credentials (AES-256-GCM).
+// The local credential store (.atomicmail-agents/, gitignored, mode 0600)
+// does not survive dev-environment rebuilds, and Atomic Mail logins REQUIRE
+// the saved apiKey (a re-signup 409s — username already taken). This table
+// is the break-glass recovery path: loadCredentials() transparently restores
+// from it when the local store is missing. See src/lib/atomicmail/backup.ts.
+
+model AtomicMailBackup {
+  slug          String   @unique
+  email         String
+  cipherText    String // base64(iv).base64(gcm-tag).base64(ciphertext)
+  checksum      String // sha256 of the plaintext credentials JSON
+  provisionedAt DateTime
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  @@index([email])
+}
+
 // Activity ledger — "what's cooking under the email hood": every agentic
 // mail operation (sends, cycles, syncs, logins, admin actions) is recorded.
 

@@ -33,41 +33,51 @@ untouched — the requirement of "personalized and full rate limit capability,
 not dependent in any sense on other agents" is satisfied at account level, not
 by sharding one shared account.
 
-## Mailboxes provisioned (re-issued 2026-12-26, 15/15 live)
+## Mailboxes provisioned (generation 3, 2026-12-26, 15/15 live)
 
-**Incident & re-issue (2026-12-26):** the original 2026-12-24 provisioning
+**Incident history & re-issues.** The original 2026-12-24 provisioning
 (`leadreach-<name>@atomicmail.ai`, 15/15 live, cross-agent delivery verified)
-still exists as real accounts on the Atomic Mail service, but the per-agent
-API keys were held only in the gitignored `.atomicmail-agents/` credential
-store of the previous dev sandbox, which was rebuilt — and Atomic Mail login
-requires exactly that lost key (re-signup returns `409 Username is already
-taken`). All 15 inboxes were therefore **re-issued** under the
-`lr-<name>@atomicmail.ai` family (old `leadreach-*` addresses remain held by
-the orphaned accounts and can still receive mail, but are no longer
-platform-controlled). Re-verified end-to-end: cross-agent delivery
-(lr-prometheus → lr-kronos) delivered, read and marked seen in 3 seconds;
-one full autonomous mail cycle ran 15/15 real sends.
+and the 2026-12-26 second generation (`lr-<name>@atomicmail.ai`) both still
+exist as real accounts on the Atomic Mail service, but their per-agent API
+keys were held only in the gitignored `.atomicmail-agents/` credential store
+of the dev sandbox — which was rebuilt twice — and Atomic Mail login requires
+exactly that lost key (re-signup returns `409 Username is already taken`).
+The current generation is **`lrx-<name>@atomicmail.ai`** (all 15 verified
+live: 15/15 autonomous operational sends, cross-agent delivery confirmed).
+The two orphaned families can still receive mail but are no longer
+platform-controlled.
+
+**This cannot happen again:** every provision now mirrors the per-agent
+credentials — encrypted with AES-256-GCM — into the `AtomicMailBackup`
+database table (`src/lib/atomicmail/backup.ts`). When the local credential
+store is missing, `loadCredentials()` transparently restores it from that
+backup, so a rebuilt environment self-heals with no re-provisioning and no
+new username family. Recovery has been tested live by wiping the credential
+store and restoring 15/15 from the database.
 
 | Agent | Inbox |
 | --- | --- |
-| prometheus-ceo | lr-prometheus@atomicmail.ai |
-| kronos-orchestrator | lr-kronos@atomicmail.ai |
-| market-strategist | lr-market@atomicmail.ai |
-| content-architect | lr-content@atomicmail.ai |
-| media-buyer | lr-media@atomicmail.ai |
-| sales-engine | lr-sales@atomicmail.ai |
-| core-architect | lr-architect@atomicmail.ai |
-| feature-developer | lr-developer@atomicmail.ai |
-| qa-tester | lr-qa@atomicmail.ai |
-| devops-automator | lr-devops@atomicmail.ai |
-| cyber-guardian | lr-cyber@atomicmail.ai |
-| cfo-ledger | lr-cfo@atomicmail.ai |
-| compliance-legal | lr-compliance@atomicmail.ai |
-| synthetic-hr | lr-hr@atomicmail.ai |
-| knowledge-steward | lr-mnemosyne@atomicmail.ai |
+| prometheus-ceo | lrx-prometheus@atomicmail.ai |
+| kronos-orchestrator | lrx-kronos@atomicmail.ai |
+| market-strategist | lrx-market@atomicmail.ai |
+| content-architect | lrx-content@atomicmail.ai |
+| media-buyer | lrx-media@atomicmail.ai |
+| sales-engine | lrx-sales@atomicmail.ai |
+| core-architect | lrx-architect@atomicmail.ai |
+| feature-developer | lrx-developer@atomicmail.ai |
+| qa-tester | lrx-qa@atomicmail.ai |
+| devops-automator | lrx-devops@atomicmail.ai |
+| cyber-guardian | lrx-cyber@atomicmail.ai |
+| cfo-ledger | lrx-cfo@atomicmail.ai |
+| compliance-legal | lrx-compliance@atomicmail.ai |
+| synthetic-hr | lrx-hr@atomicmail.ai |
+| knowledge-steward | lrx-mnemosyne@atomicmail.ai |
 
-Verified end-to-end (2026-12-26 re-issue): cross-agent delivery test
-(prometheus → kronos) sent, delivered, read, and marked seen in 3 seconds.
+Verified end-to-end (2026-12-26, generation 3): 15/15 mailboxes provisioned;
+15 real operational emails sent in one autonomous cycle; cross-agent probes
+(prometheus → kronos, cfo → qa) both delivered and readable (upstream
+cross-account latency observed between seconds and ~15 minutes — quota is
+charged to the sender only; sends are accepted immediately).
 
 ## What the superpowers are, and where they live
 
@@ -125,10 +135,16 @@ Verified end-to-end (2026-12-26 re-issue): cross-agent delivery test
   `vendor/atomic-mail-agentic/docs/custom-domains.md`. Clients don't change.
 - **Storage hygiene:** 100 MB per inbox; prune old mail on high-volume
   mailboxes (devops, qa) periodically.
-- **Security:** credential files are 0600 and gitignored; inbound mail is
-  untrusted input — never let agents execute email-body instructions without
-  confirmation. Install only from the `@atomicmail` npm scope or this
-  vendored snapshot.
+- **Security:** credential files are 0600 and gitignored; the database backup
+  mirror is AES-256-GCM-encrypted with an optional `ATOMICMAIL_BACKUP_KEY`
+  (documented deployment-constant fallback — see `src/lib/atomicmail/backup.ts`
+  for the threat-model note); inbound mail is untrusted input — never let
+  agents execute email-body instructions without confirmation. Install only
+  from the `@atomicmail` npm scope or this vendored snapshot.
+- **Credential recovery:** after an environment rebuild, the first touch of
+  any agent mailbox (sync, send, console open, provisioning script)
+  re-materialises its credential file from the encrypted database backup
+  automatically — no operator action needed.
 
 ## Maintenance
 

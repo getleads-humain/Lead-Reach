@@ -1,8 +1,8 @@
 # Workforce & OpsLoop
 
-LeadReach operates **two complementary AI systems**: the *pipeline agents* (8 specialists that execute lead generation) and the *Workforce* (14 AI employees that operate the platform itself, 24/7). This page documents both and the OpsLoop engine that drives them.
+LeadReach operates **two complementary AI systems**: the *pipeline agents* (8 specialists that execute lead generation) and the *Workforce* (15 AI employees that operate the platform itself, 24/7). This page documents both, the OpsLoop engine that drives them, and the agentic email system that gives every employee a real inbox.
 
-## The Workforce — 14 AI Employees
+## The Workforce — 15 AI Employees
 
 Seeded automatically on first boot (self-healing: an empty WorkforceAgent table triggers the seed), organized in four departments:
 
@@ -35,8 +35,13 @@ Seeded automatically on first boot (self-healing: an empty WorkforceAgent table 
 | DevOps & CI/CD Deployment Automator | Builds, deploys, pipeline health |
 | Automated QA & Performance Tester | QA sweeps, performance |
 | Cyber-SRE & Intrusion Guardian | Security posture, incident response |
+| **MNEMOSYNE** — Knowledge Steward | Auto-pilot knowledge base curation (12 h cadence, live-web research, gap authoring) |
 
-Current footprint: 211+ WorkforceTasks executed, 229 knowledge documents, 417 activity logs, 141 inter-agent chat messages.
+Current footprint (2026-12-26): 15 agents live, 378 workforce documents, 215+ activity logs, 67 knowledge-steward runs (352 documents improved, 105k+ words added), 15 dedicated mailboxes with 68 email-ops ledger entries — every metric visible live in the portal and consoles.
+
+## Agentic Email — every employee owns a real inbox
+
+Each of the 15 agents has a **dedicated `@atomicmail.ai` account** (`lrx-<name>` family) with fully independent rate limits (100 messages/day, 100 recipients/day, 100 MB storage per account). A background loop (`src/lib/email-ops/loop.ts`, 20-minute cadence) keeps every session warm, syncs all inboxes, and round-robins one agent per tick through its autonomous mail routine — the agent reads its own inbox, triages inbound mail, and sends its real operational email from its own account with per-subject/day de-duplication. Credentials are mirrored AES-256-GCM-encrypted into the `AtomicMailBackup` table so mailboxes survive environment rebuilds without re-provisioning. The founder-only **Email Ops Console** (`/email-ops`) exposes every mailbox, quota meter, cached thread, and the full activity ledger. Full integration guide: `docs/atomic-mail-integration.md`.
 
 ## OpsLoop — the 24/7 Real-Ops Engine
 

@@ -1851,3 +1851,29 @@ WHAT WAS DONE:
 - VERIFICATION: prod build + real browser pass — landing SSR contains all email-ops links; authenticated /app sidebar and /ai-hub both contain the entry (temp Supabase test user created via admin API for the check, then deleted); /email-ops founder gate renders and functions; tsc 191/191 + eslint 119/119, zero new errors vs ratchet.
 
 GATES: no new public auth surface (console still gated by the founder login); buttons are links only; throwaway verification scripts and the test auth user were removed after the check.
+
+## 2026-12-26 (afternoon) — Full-platform verification sweep + credential-backup hardening + consumer-docs refresh
+
+CONTEXT: user asked to check the actual working of each corner of the platform — E-mail Ops, Knowledge Base Admin, and all other functionality — verifying everything is functional, active, running, and connected; then to update the README and other consumer-facing documentation with all the latest information.
+
+WHAT WAS DONE:
+
+PLATFORM VERIFICATION (live production build, standalone server on :3000):
+- Root cause found first: the sandbox had been rebuilt again — .atomicmail-agents/ (15 per-agent Atomic Mail apiKeys) was empty and .env had lost IFM/ATOMICMAIL secrets. This was the SECOND credential-store loss (the lr-* family from the morning had been orphaned the same way the leadreach-* family was on 12-24).
+- CREDENTIAL-BACKUP SYSTEM (new, closes the root cause): prisma model AtomicMailBackup + src/lib/atomicmail/backup.ts (AES-256-GCM seal/unseal, checksum-verified); AtomicMailClient.register() now mirrors every provision into the encrypted DB table; loadCredentials() transparently restores the local credential file from the backup when the store is missing (self-heal on any future rebuild). ATOMICMAIL_BACKUP_KEY env documented in .env.example with an explicit deployment-constant fallback + threat-model note.
+- THIRD-GENERATION MAILBOXES: agents.ts re-issued under the lrx-<name> family (usernames are permanently taken on the service, so re-signup 409s; new accounts were needed since the lr-* keys were lost). Provisioned 15/15 across two budget-aware runs (~15 min), each provision mirrored to the DB backup. RECOVERY TESTED LIVE: wiped the entire credential store, restored 15/15 from the database.
+- EMAIL OPS VERIFIED END-TO-END: /api/atomicmail/status 15/15; cross-agent delivery probes (prometheus→kronos, cfo→qa) both delivered (upstream cross-account latency observed: seconds…~15 min — quota charged to sender only); founder gate (307 unauth, wrong-password 401, login session ok); console page + overview/mailboxes/messages/sync/agent-cycle APIs all green; server-side full sync 15/15 in 38.5 s; email-ops-seed ran a full autonomous cycle — 14 real operational emails sent + 1 correctly de-duplicated, then 15/15 post-cycle sync. Fixed in iteration: the standalone server must be started via node .next/standalone/server.js — a stray `next start` against the standalone build config returns empty bodies on heavy routes (replaced it).
+- KNOWLEDGE BASE VERIFIED: /knowledge renders (297 docs · 4,019 chunks); stats/search/gap-report APIs green; steward.state row had been clobbered AGAIN (24h/6-docs defaults, zeroed aggregates) — rebuilt from the ledger via scripts/steward-rebuild-state.ts (66 runs, cadence 12h, docsPerRun 12); forced run PASS (run 67, +1 doc improved, nextRunAt scheduled correctly).
+- BROAD SWEEP: api-sweep.sh across 75 routes — 21×200, 48×307 (auth redirects by design), 3×400 (param validation), 2×405 (method guards), 1×401 — ZERO 5xx. Real-browser pass (agent-browser): UI login → /app, /portal, /ai-hub, /knowledge all render; authenticated APIs all 200 in-session; sidebar shows Email Ops Console + Knowledge Base Admin entries. Instrumentation logs confirm 15 AI employees, OpsLoop jobs OK (repair_verify, db_audit, llm.health_probe — IFM K2-Horizon 827 ms after .env restore), EmailOps + crawl4ai loops started.
+- CI RATCHETS HOLD: tsc 191/191, eslint 119/119 (new backup.ts + client/agents changes add zero errors).
+
+CONSUMER-FACING DOCS REFRESH:
+- README.md: header/tagline rewritten for the 3-layer platform (15-agent workforce + 8 pipeline agents + agentic email); new sections "The 15-Agent AI Workforce", "Email Ops: Agentic Email System", "Knowledge Base Admin & Auto-Pilot Curation"; Internal & Ops Consoles route table (/email-ops, /knowledge, /ai-hub, /api-docs); tech stack corrected (IFM K2-Horizon primary LLM, Atomic Mail agentic email, npm/Node 24 — not Bun); Security section gains agentic-email credential handling; Roadmap "Email Integration" marked shipped (ops email) with user-facing SMTP still upcoming; ToC anchors fixed.
+- docs/atomic-mail-integration.md: generation-3 incident history (leadreach-* → lr-* → lrx-*), the AtomicMailBackup recovery system, verified-status paragraph, credential-recovery operational note.
+- docs/wiki/Home.md: status table now 15 employees + Agentic Email + KB Admin + LLM-layer rows; Start-Here descriptions updated; "Platform in One Minute" gains email + knowledge lines.
+- docs/wiki/Workforce-and-OpsLoop.md: 15 employees (MNEMOSYNE row added), current footprint stats, new "Agentic Email" section.
+- docs/wiki/API-Reference.md: new sections — Agentic Email (atomicmail), Email Ops Console APIs, Knowledge Base APIs.
+- docs/wiki/Development-Guide.md: env table gains IFM/ATOMICMAIL/EMAIL_CONSOLE/EMAIL_OPS/ATOMICMAIL_BACKUP_KEY rows; scripts table gains the atomicmail + email-ops + steward tools.
+- knowledge/integrations/atomic-mail.md: registry table + provenance note moved to the lrx-* family with the root-cause-closed paragraph.
+
+GATES: tsc 191/191 and lint 119/119 ratchets untouched; .env secrets never printed or committed (values live only in the gitignored .env); backup table is ciphertext-only with sha256 checksums.

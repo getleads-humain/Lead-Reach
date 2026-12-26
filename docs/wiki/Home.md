@@ -16,7 +16,10 @@ This wiki is the authoritative documentation home for the platform. Every page i
 | Secret scanning alerts | ✅ **0 open** |
 | `npm audit` | ✅ **0 vulnerabilities** |
 | Production server | ✅ Standalone Next.js build, health-checked |
-| Workforce OpsLoop | ✅ 14 AI employees, 24/7 real-ops engine |
+| Workforce OpsLoop | ✅ 15 AI employees, 24/7 real-ops engine |
+| Agentic Email (Email Ops) | ✅ 15 dedicated `@atomicmail.ai` inboxes, JMAP, founder console at `/email-ops` |
+| Knowledge Base Admin | ✅ 297-doc corpus, MNEMOSYNE auto-pilot (12 h cadence) at `/knowledge` |
+| LLM inference layer | ✅ IFM K2-Horizon primary, GLM fallbacks |
 | GitHub Pages | ✅ https://getleads-humain.github.io/Lead-Reach/ |
 
 ---
@@ -28,11 +31,11 @@ This wiki is the authoritative documentation home for the platform. Every page i
 | [[Architecture]] | Layered system design, tech stack, data model, runtime topology |
 | [[Lead-Generation-Pipeline]] | The core product: campaign → discovery → enrichment → qualification → outreach, stage by stage |
 | [[Keyword-Driven-Discovery]] | How main keywords drive web search, the relevance filter, and fallback chains |
-| [[Workforce-and-OpsLoop]] | The 14 AI employees, the 240-second ops cycle, and the 8 pipeline agents |
+| [[Workforce-and-OpsLoop]] | The 15 AI employees, the 240-second ops cycle, the 8 pipeline agents, and the agentic email system |
 | [[Development-Guide]] | Environment setup, every script, build & server lifecycle, database management |
 | [[CI-CD-and-Quality-Gates]] | The ratchet system, hard gates, all five GitHub workflows |
 | [[Security-Posture]] | Zero-alert security state, defense layers, secrets policy, disclosure |
-| [[API-Reference]] | Every API surface: campaigns, leads, agents, workforce, billing, SSE protocol |
+| [[API-Reference]] | Every API surface: campaigns, leads, agents, workforce, knowledge, atomic mail, email-ops console, billing, SSE protocol |
 | [[Operations-Runbook]] | Health checks, incident playbooks, recovery procedures, E2E smoke tests |
 
 ## The Platform in One Minute
@@ -44,6 +47,8 @@ This wiki is the authoritative documentation home for the platform. Every page i
 5. **Qualification scores each lead** across five dimensions (firmographic, intent, reachability, strategic value, data completeness) into hot / warm / cold tiers.
 6. **Outreach drafts personalized messages** and the pipeline advances leads through stages to closed-won.
 7. **A 24/7 Workforce OpsLoop** runs one real operational job every 240 seconds — GitHub sync, DB audits, route sweeps, health probes, training, daily briefs.
+8. **Every agent owns a real inbox** — 15 dedicated `@atomicmail.ai` mailboxes with independent per-agent quotas; agents autonomously read and send operational mail, observable from the founder-only Email Ops Console (`/email-ops`).
+9. **The knowledge base curates itself** — the MNEMOSYNE steward refreshes the 297-document corpus on a 12-hour auto-pilot cycle with live-web research and fresh citations (`/knowledge`).
 
 For the marketing-oriented overview, see the [README](https://github.com/getleads-humain/Lead-Reach#readme). For the truth about how every subsystem actually works, read the pages above.
 

@@ -17,6 +17,7 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 
 import { fetchCapability, performPoWAndSession } from './auth';
+import { findCredentialBackup, saveCredentialBackup } from './backup';
 import { resolveApiUrl, resolveAuthUrl, resolveScryptSalt } from './constants';
 import { decodeJwtPayload, isCapabilityExpired, isSessionExpired } from './jwt';
 import {
@@ -84,12 +85,32 @@ async function tryRead(path: string): Promise<string | undefined> {
   }
 }
 
+/**
+ * Load one agent's credentials: local file first; when the local store is
+ * missing (fresh environment rebuild), transparently restore from the
+ * encrypted database backup and re-materialise the local file — so mail
+ * operations self-heal without a re-provision (a re-signup would 409:
+ * usernames are permanently taken on the Atomic Mail service).
+ */
 export async function loadCredentials(slug: string): Promise<AgentCredentials | undefined> {
   const raw = await tryRead(credentialPath(slug));
-  if (!raw) return undefined;
+  if (raw) {
+    try {
+      return JSON.parse(raw) as AgentCredentials;
+    } catch {
+      return undefined;
+    }
+  }
   try {
-    return JSON.parse(raw) as AgentCredentials;
+    const restored = await findCredentialBackup(slug);
+    if (!restored?.apiKey) return undefined;
+    await writeSecret(credentialPath(slug), JSON.stringify(restored, null, 2) + '\n');
+    console.warn(
+      `[atomicmail] local credential store was empty — restored '${slug}' from the encrypted DB backup.`,
+    );
+    return restored;
   } catch {
+    // Backup unavailable (table missing / DB unreachable) — behave like before.
     return undefined;
   }
 }
@@ -196,8 +217,18 @@ export class AtomicMailClient {
       agentSlug: this.slug,
     };
     await writeSecret(credentialPath(this.slug), JSON.stringify(creds, null, 2) + '\n');
-    await writeSecret(sessionPath(this.slug), this.sessionJWT);
-    await writeSecret(capabilityPath(this.slug), this.capabilityJWT);
+    await writeSecret(sessionPath(this.slug), this.sessionJWT!);
+    await writeSecret(capabilityPath(this.slug), this.capabilityJWT!);
+    // Break-glass durability: mirror the apiKey into the encrypted DB backup
+    // so an environment rebuild can restore this account (see backup.ts).
+    try {
+      await saveCredentialBackup(creds);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      console.warn(
+        `[atomicmail] credential DB backup failed for '${this.slug}' (non-fatal): ${message.slice(0, 160)}`,
+      );
+    }
     return { inbox: this.inboxId, accountId, apiKey: this.apiKey };
   }
 

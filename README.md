@@ -1,6 +1,6 @@
 # LeadReach AI — Autonomous Agentic Lead Generation Platform
 
-> Deploy 8 specialized AI agents that discover, enrich, qualify, and engage leads across 17+ internet channels — all on autopilot. Turn your sales pipeline into an autonomous machine.
+> A 15-agent AI workforce that operates the platform 24/7, 8 pipeline specialists that discover, enrich, qualify, and engage leads across 17+ internet channels, a fully agentic email system with one dedicated inbox per agent, and a self-curating knowledge base — all on autopilot.
 
 ---
 
@@ -8,7 +8,10 @@
 
 - [What Is LeadReach AI?](#what-is-leadreach-ai)
 - [How It Works: The Full Pipeline](#how-it-works-the-full-pipeline)
-- [The 8 AI Agents](#the-8-ai-agents)
+- [The 8 Pipeline Agents](#the-8-pipeline-agents)
+- [The 15-Agent AI Workforce](#the-15-agent-ai-workforce)
+- [Email Ops: Agentic Email System](#email-ops-agentic-email-system)
+- [Knowledge Base Admin & Auto-Pilot Curation](#knowledge-base-admin--auto-pilot-curation)
 - [17+ Internet Channels](#17-internet-channels)
 - [Platform Architecture](#platform-architecture)
 - [For End-Users: Getting Results](#for-end-users-getting-results)
@@ -27,7 +30,11 @@
 
 ## What Is LeadReach AI?
 
-LeadReach AI is a fully autonomous, agentic lead generation platform that replaces manual prospecting with a coordinated workforce of 8 AI agents. Each agent is a specialist — one discovers prospects, another enriches their data, another qualifies them against your ideal customer profile, and another crafts personalized outreach messages. Together, they form an always-on pipeline that delivers qualified leads while you sleep.
+LeadReach AI is a fully autonomous, agentic lead generation platform that replaces manual prospecting with a coordinated workforce of AI agents. It runs on three mutually reinforcing layers:
+
+1. **The AI Workforce** — 15 AI employees that operate the platform itself around the clock (executive direction, orchestration, market strategy, content, media, sales, engineering, QA, DevOps, security, finance, compliance, people ops, and knowledge stewardship), executing real operational jobs every 240 seconds through the OpsLoop engine.
+2. **The Pipeline Agents** — 8 specialists that execute the lead-generation lifecycle: one discovers prospects, another enriches their data, another qualifies them against your ideal customer profile, and another crafts personalized outreach messages.
+3. **The Agentic Email System** — every agent has its own dedicated `@atomicmail.ai` inbox with fully independent rate limits, and autonomously sends and reads real operational email from the founder-only Email Ops Console.
 
 The platform is built on top of **Agent-Reach**, an open-source toolkit that gives AI agents real internet access through 17+ channels. This means every agent can search LinkedIn, read company websites, scan Twitter conversations, browse GitHub repositories, watch YouTube videos, and mine Reddit discussions — all simultaneously and autonomously, without any human intervention.
 
@@ -69,7 +76,7 @@ The Pipeline Manager tracks lead stages, schedules follow-ups, and maintains pip
 
 ---
 
-## The 8 AI Agents
+## The 8 Pipeline Agents
 
 Each agent is a specialist with a defined role, specific channel access, and a unique set of capabilities. Together, they form a coordinated workforce that handles the entire lead generation lifecycle.
 
@@ -143,6 +150,42 @@ Produces comprehensive analytics reports from your campaign data. It aggregates 
 - **Channel Access**: None — operates on collected data
 - **Core Capability**: Data aggregation, insight generation, trend analysis, performance reporting
 - **Output**: Comprehensive report with executive summary, key metrics, campaign analysis, recommendations, and identified risks
+
+---
+
+## The 15-Agent AI Workforce
+
+While the pipeline agents generate leads, a second, permanent AI workforce **operates the platform itself** — 15 AI employees seeded automatically on first boot (self-healing: an empty workforce table re-triggers the seed) and organized into four departments:
+
+| Department | Employees |
+|------------|-----------|
+| **Executive** | PROMETHEUS (CEO agent — top-level direction), KRONOS (master orchestrator & state manager) |
+| **Growth** | Market Intelligence & ICP Strategist, Multi-Channel Outbound Sales Engine, Performance Marketing & Media Buyer, Content Architect & Creative Director |
+| **Operations** | CFO Ledger & Unit-Economics Agent, Regulatory Compliance & Legal General Counsel, Synthetic HR & System Hygiene Agent |
+| **Technology** | Principal Core Architect, Feature Developer & Refactoring Engineer, DevOps & CI/CD Deployment Automator, Automated QA & Performance Tester, Cyber-SRE & Intrusion Guardian, Knowledge Steward (MNEMOSYNE) |
+
+**The OpsLoop engine** runs one real operational job every 240 seconds, around the clock — GitHub sync verification, route sweeps, repair verification, database audits, LLM health probes, live-web research pulses, prospecting pulses, training sessions, and daily executive briefs. Every job creates a real task, writes real work logs, and reports to KRONOS. The workforce portal (`/app` → AI Workforce) exposes every employee, their live status, inter-agent chat, sessions, and documents.
+
+---
+
+## Email Ops: Agentic Email System
+
+Every one of the 15 agents owns a **real, dedicated `@atomicmail.ai` inbox** — provisioned as separate accounts so each agent's mail capability has fully independent rate limits (100 messages/day, 100 recipients/day, 100 MB storage, and its own auth bucket per account — never shared, never throttled by another agent's usage). Mail moves over **JMAP (RFC 8620/8621)**; account auth uses proof-of-work + session JWTs.
+
+- **Autonomous mail routines** — a background loop syncs every inbox every 20 minutes and round-robins one agent per tick; each agent reads its own inbox, triages what it finds, and sends its real operational email (board updates, orchestration run reports, editorial coordination, deploy confirmations, invoice exchanges, audit correspondence…) from its own account, with per-subject/day de-duplication.
+- **The Email Ops Console (`/email-ops`)** — a founder-only command center (independent scrypt-hashed credentials, opaque session cookies, brute-force lockout) showing every agent mailbox with live quota gauges, cached inbound/outbound threads, the "what's cooking under the email hood" activity ledger, manual compose, and one-click sync / agent-cycle triggers. Reachable from the landing hero, the marketing header, the app sidebar, and the AI Hub.
+- **Machine endpoints** — `POST /api/atomicmail/send` and `/api/atomicmail/inbox` deliver per-agent sending to the rest of the platform (email-engine `EMAIL_PROVIDER=atomicmail`), guarded by a Bearer secret; `/api/atomicmail/status` is the open 15-mailbox inventory.
+- **Durable credentials** — per-agent API keys live encrypted (AES-256-GCM) in the database as a break-glass backup, so mailboxes survive environment rebuilds without re-provisioning.
+
+---
+
+## Knowledge Base Admin & Auto-Pilot Curation
+
+A 297-document / 4,019-chunk knowledge base powers every agent's research, with a public admin console at `/knowledge`:
+
+- **MNEMOSYNE auto-pilot** — the Knowledge Steward refreshes the corpus on a 12-hour cadence: each run picks stale docs, re-researches them on the live web with the LLM, and rewrites sections with fresh citations (67 runs so far: 352 documents improved, 105,414 words added, 1,350 sources cited). Auto-pilot state, run history, and per-run metrics are all visible and controllable (Run Now / Pause / cadence) from the console.
+- **Gap-driven authorship** — a gap report continuously maps coverage holes by category/region/industry; the steward authors the missing documents to close them.
+- **Semantic + keyword search** across all 20 categories, with an analytics tab and per-document freshness tracking.
 
 ---
 
@@ -546,14 +589,15 @@ Every channel function implements a multi-source pipeline. If the primary source
 | Components | shadcn/ui + Radix Primitives | Latest |
 | Animation | Framer Motion | Latest |
 | State Management | Zustand | Latest |
-| Database | SQLite via Prisma ORM | Latest |
-| AI/LLM | z-ai-web-dev-sdk | Latest |
+| Database | SQLite via Prisma ORM (Supabase for auth & user accounts) | Latest |
+| AI/LLM | IFM K2-Horizon (primary) + GLM fallbacks via the callLLM funnel | Latest |
+| Email | Atomic Mail agentic (JMAP RFC 8620/8621, one account per agent) | Vendored MIT |
 | Charts | Recharts | Latest |
 | Icons | Lucide React | Latest |
 | Notifications | Sonner (Toaster) | Latest |
-| Package Manager | Bun | Latest |
+| Package Manager | npm | 10.x |
 | Build Tool | Next.js Turbopack | Built-in |
-| Runtime | Bun | Latest |
+| Runtime | Node.js | 24.x |
 
 ### Agent-Reach Toolkit (Channel Backends)
 
@@ -591,21 +635,32 @@ Every channel function implements a multi-source pipeline. If the primary source
 | Campaigns | Create, manage, and monitor lead generation campaigns |
 | Leads | Full lead database with search, filters, and detail views |
 | Agents | Agent management, execution controls, and real-time progress |
+| AI Workforce | The 15-agent workforce portal — live status, inter-agent chat, sessions, documents |
 | Outreach | Message drafts, sent items, and response tracking |
 | Reports | Analytics dashboards, campaign performance, and AI-generated insights |
 
+### Internal & Ops Consoles
+
+| Route | Purpose |
+|-------|---------|
+| `/email-ops` | Founder-only Email Ops Console — 15 agent mailboxes, live quotas, threads, activity ledger, sync & agent-cycle controls (own login gate) |
+| `/knowledge` | Knowledge Base Admin — 297-doc corpus browser, MNEMOSYNE auto-pilot control (Run Now / Pause / cadence), run history, gap report, semantic search |
+| `/ai-hub` | AI Activation Hub — all 24 AI features with one-click activation |
+| `/api-docs` | API documentation for the platform's REST surface |
+
 ### API Endpoints
 
-All data flows through RESTful API routes under `/api/`, supporting CRUD operations for campaigns, leads, outreach, and agent tasks, plus specialized endpoints for AI chat and Agent-Reach channel management.
+All data flows through RESTful API routes under `/api/`, supporting CRUD operations for campaigns, leads, outreach, and agent tasks, plus specialized surfaces for AI chat, the workforce (`/api/workforce`), the knowledge base (`/api/knowledge/*`), and the agentic email system (`/api/atomicmail/*` — per-agent send/inbox/status; `/api/email-ops/*` — console APIs behind the founder session).
 
 ---
 
 ## Security & Privacy
 
-- **Data Storage**: All data stored locally in SQLite — no external database dependencies
-- **API Keys**: Platform API keys (Bilibili, etc.) are managed server-side and never exposed to the client
+- **Data Storage**: Campaign and lead data stored locally in SQLite — no external database dependency for core data; user accounts and auth handled by Supabase
+- **API Keys**: Platform API keys are managed server-side and never exposed to the client
+- **Agentic Email Credentials**: Each agent's Atomic Mail key lives in a gitignored, 0600-mode credential store, mirrored only as an AES-256-GCM-encrypted row in the database; the Email Ops Console uses scrypt-hashed founder credentials with opaque HttpOnly session cookies, server-side revocation, and brute-force lockout
 - **No Direct Channel Credentials**: LinkedIn and Twitter access uses smart fallback pipelines via public APIs and search engines — no user credentials are stored
-- **LLM Processing**: All AI processing happens through the secure z-ai-web-dev-sdk backend
+- **LLM Processing**: All AI processing happens through the server-side LLM funnel (IFM K2-Horizon primary, GLM fallbacks) — no keys ever reach the browser
 - **Draft-First Outreach**: All outreach messages are generated as drafts requiring human review before sending
 - **Channel Transparency**: Every agent action is logged with channel source, operation, success status, and timestamp
 
@@ -615,8 +670,11 @@ All data flows through RESTful API routes under `/api/`, supporting CRUD operati
 
 ### Current Capabilities (v0.2)
 
-- 8 specialized AI agents with full autonomous execution
-- 17+ internet channels with multi-source fallback pipelines
+- 8 specialized pipeline agents with full autonomous execution across 17+ internet channels
+- A 15-agent AI workforce operating the platform 24/7 through the OpsLoop engine
+- Agentic email system: 15 dedicated `@atomicmail.ai` inboxes with independent per-agent rate limits, autonomous mail routines, and the founder-only Email Ops Console
+- Self-curating knowledge base (297 documents) with the MNEMOSYNE auto-pilot on a 12-hour refresh cadence
+- IFM K2-Horizon as primary LLM provider with automatic GLM fallbacks
 - Multi-dimensional lead scoring (5 dimensions)
 - Personalized outreach composition
 - Campaign management and pipeline tracking
@@ -625,7 +683,7 @@ All data flows through RESTful API routes under `/api/`, supporting CRUD operati
 
 ### Upcoming
 
-- **Email Integration**: Direct send capability via SMTP/SendGrid for approved outreach
+- **User-Facing SMTP**: Direct outbound send for approved outreach via SMTP/SendGrid (the agentic ops email system is live today)
 - **CRM Sync**: Bidirectional sync with HubSpot, Salesforce, and Pipedrive
 - **Agent Customization**: Custom agent definitions and skill configuration
 - **Team Collaboration**: Multi-user access with role-based permissions

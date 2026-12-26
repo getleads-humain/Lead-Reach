@@ -61,6 +61,41 @@ Lead records carry 35+ fields across company info, location, contacts, key peopl
 
 OpsLoop job outcomes (`repo.git_sync`, `platform.db_audit`, …) surface through these — see [[Workforce-and-OpsLoop]] for the job registry.
 
+## Agentic Email (Atomic Mail, per-agent inboxes)
+
+| Endpoint | Method | Purpose |
+|----------|--------|---------|
+| `/api/atomicmail/status` | GET | 15-mailbox inventory: address, provisioned state, per-agent quota block (no network calls) |
+| `/api/atomicmail/provision` | POST | Register one (`{ slug }`) or all (empty) inboxes; idempotent, one PoW per missing signup |
+| `/api/atomicmail/send` | POST | Send from that agent's dedicated inbox over JMAP — `{ slug, to, subject, text, html?, cc?, bcc?, fromName? }` |
+| `/api/atomicmail/inbox` | GET | Read an agent's inbox: `?slug=…&limit=N`, `&messageId=…`, `&search=…` |
+| `/api/atomicmail/inbox` | POST | `{ slug, markSeen: [ids] }` — mark messages seen |
+
+`provision`/`send`/`inbox` require `Authorization: Bearer <ATOMICMAIL_API_SECRET>` (same-origin allowed when unset). Each agent's quota is enforced per account — never shared. Full guide: `docs/atomic-mail-integration.md`.
+
+## Email Ops Console (founder-only APIs, behind `/email-ops` session)
+
+| Endpoint | Method | Purpose |
+|----------|--------|---------|
+| `/api/email-ops/auth/login` / `logout` | POST | Founder session (scrypt-hashed `EmailOpsAdmin` credentials; opaque HttpOnly cookie; 5 fails / 15 min lockout) |
+| `/api/email-ops/overview` | GET | Console dashboard: mailbox stats, quota ceilings, unread counts, activity ledger |
+| `/api/email-ops/mailboxes` | GET | All 15 mailboxes with live sync state and per-agent quota meters |
+| `/api/email-ops/messages` | GET / POST | Cached threads per agent (`?slug=…`) / mark messages seen |
+| `/api/email-ops/sync` | POST | Live JMAP pull for one (`{ slug }`) or all (`{}`) inboxes — errors isolated per agent |
+| `/api/email-ops/agent-cycle` | POST | Run the next (or a named) agent's autonomous mail routine — real read + send |
+| `/api/email-ops/compose`, `/message` | POST | Founder-composed send from any agent mailbox; full message fetch |
+
+## Knowledge Base
+
+| Endpoint | Method | Purpose |
+|----------|--------|---------|
+| `/api/knowledge/stats`, `/list`, `/search`, `/doc` | GET | Corpus stats (297 docs / 4,019 chunks), browsing, keyword + semantic search, full document fetch |
+| `/api/knowledge/gap-report`, `/analytics` | GET | Coverage gaps by category/region/industry; corpus analytics |
+| `/api/knowledge/steward` | GET / POST | MNEMOSYNE auto-pilot state, run history, and controls (run-now / pause / cadence) |
+| `/api/knowledge/semantic`, `/precompute-embeddings` | GET / POST | Semantic index queries; embedding precompute |
+
+The steward auto-pilot refreshes stale documents on a 12-hour cadence with live-web research (LLM: IFM K2-Horizon primary). Console UI: `/knowledge`.
+
 ## Enrichment & Research
 
 | Endpoint | Method | Purpose |

@@ -20,7 +20,12 @@ Copy the required variables into `.env` (never committed; the repo ships `.env.e
 | `DIRECT_URL` | Direct DB connection (Supabase-style flows) |
 | `NEXT_PUBLIC_SUPABASE_URL` / `NEXT_PUBLIC_SUPABASE_ANON_KEY` | Client auth config (inlined into the build) |
 | `SUPABASE_SERVICE_ROLE_KEY` | Server-side Supabase admin ops |
-| `ZHIPU_API_KEY` | z-ai SDK / LLM gateway credentials |
+| `ZHIPU_API_KEY` | z-ai SDK / LLM gateway credentials (GLM fallback tier) |
+| `IFM_API_KEY` / `IFM_BASE_URL` / `IFM_MODEL` | **Primary** text-LLM provider (IFM K2-Horizon-375B-A23B, OpenAI-compatible) — tried first for every text task by the `callLLM` funnel |
+| `ATOMICMAIL_API_SECRET` | Bearer guard for `/api/atomicmail/{provision,send,inbox}` machine endpoints (same-origin allowed when unset) |
+| `ATOMICMAIL_BACKUP_KEY` | AES-256-GCM key material for the `AtomicMailBackup` credential-backup table (documented fallback when unset — see `src/lib/atomicmail/backup.ts`) |
+| `EMAIL_CONSOLE_USERNAME` / `EMAIL_CONSOLE_PASSWORD` | Founder credentials for the `/email-ops` console (scrypt-hashed into `EmailOpsAdmin` on first login; documented defaults) |
+| `EMAIL_OPS_LOOP_ENABLED` / `EMAIL_OPS_LOOP_INTERVAL_MS` | Agentic mail background loop (default on, 20-minute cadence) |
 | `GITHUB_TOKEN` | PAT with `repo,workflow` scopes — powers the git_sync ops job and push scripts |
 | `GH_PUSH_TOKEN` | Optional secondary push credential |
 
@@ -74,6 +79,13 @@ node scripts/make-test-session.js    # uses the configured test account
 | `workforce-snapshot.json` | Workforce state snapshot used by ops jobs |
 | `fetch-dependabot-alerts.py`, `dismiss-stale-crawl4ai-alerts.py`, `audit-ranges.py`, `fix-requirements-floors.py`, `analyze-audit.py` | Security-ops tooling used to hold the 0-alert posture |
 | `diag-*.js` | Focused diagnostics (search, LLM, auth, DB) |
+| `atomicmail-provision.ts` | Register the 15 per-agent `@atomicmail.ai` inboxes (idempotent, budget-aware, resumable; mirrors credentials into the encrypted DB backup) |
+| `atomicmail-selftest.ts` | PoW/JWT bridge self-test against the upstream fixtures (must stay 3/3) |
+| `atomicmail-mail-loop-test.ts` | Cross-agent send → deliver → read → mark-seen verification |
+| `atomicmail-route-smoke.ts` | API-route smoke harness for the atomicmail surface |
+| `email-ops-seed.ts` | First-run console population: founder admin, mailbox states, live sync, one full autonomous mail cycle |
+| `steward-rebuild-state.ts` | Rebuild `steward.state` from the append-only runs ledger (the DB state row occasionally gets clobbered) |
+| `test-knowledge-steward.ts` | Forced steward cycle test (e.g. `npx tsx scripts/test-knowledge-steward.ts 1 0`) |
 
 ## Build & Server Lifecycle (production-grade)
 
