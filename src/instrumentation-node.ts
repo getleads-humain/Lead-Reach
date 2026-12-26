@@ -74,6 +74,38 @@ export async function registerNode(): Promise<void> {
     }
   }, 15000); // after the ops loop, so the workforce tables exist
 
+  // ── AgenticMail comms layer (SMS + voice + call skills) ──────
+  // Registers the agenticmail_* workforce tools once and, when the comms
+  // server is configured, keeps voice-mission statuses fresh (terminal
+  // states stop being polled). Fully inert when AGENTICMAIL_* is unset.
+  setTimeout(async () => {
+    try {
+      const { registerAgenticMailTools } = await import('@/lib/agenticmail/tools');
+      registerAgenticMailTools();
+      console.log('[Instrumentation] AgenticMail comms tools registered (SMS · voice · call skills · inbox)');
+    } catch (error) {
+      console.warn('[Instrumentation] AgenticMail tool registration failed (non-fatal):', error);
+    }
+    if ((process.env.AGENTICMAIL_COMMS_LOOP_ENABLED ?? '1') === '0') return;
+    if (!(process.env.AGENTICMAIL_API_URL || '').trim() || !(process.env.AGENTICMAIL_API_KEY || '').trim()) return;
+    try {
+      const { refreshCallMissions } = await import('@/lib/agenticmail/actions');
+      const tick = async (): Promise<void> => {
+        try {
+          await refreshCallMissions();
+        } catch {
+          // Server unreachable — retried on the next tick.
+        }
+      };
+      await tick();
+      const timer = setInterval(() => void tick(), 10 * 60 * 1000);
+      if (typeof timer.unref === 'function') timer.unref();
+      console.log('[Instrumentation] AgenticMail call-mission refresh loop active (10 min interval)');
+    } catch (error) {
+      console.warn('[Instrumentation] AgenticMail refresh loop failed to start (non-fatal):', error);
+    }
+  }, 17000); // after the email ops loop, so all comms surfaces are up
+
   // ── Auto-start crawl4ai ────────────────────────────────────
   setTimeout(async () => {
     try {

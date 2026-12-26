@@ -38,6 +38,7 @@ import {
   Cog,
   Reply,
   MessageCircle,
+  PhoneCall,
 } from 'lucide-react';
 
 const TRUSTED_COMPANIES = [
@@ -261,6 +262,21 @@ export default function LandingPage() {
                   <span className="ml-1 inline-flex items-center gap-1 rounded-full border border-violet-400/30 bg-violet-500/10 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-violet-600/90 dark:text-violet-300/90">
                     <Shield className="h-2.5 w-2.5" />
                     Founder
+                  </span>
+                </Button>
+              </Link>
+              {/* Comms Ops Console — founder-only SMS & voice ops (AgenticMail) */}
+              <Link href="/comms-ops">
+                <Button
+                  size="lg"
+                  variant="outline"
+                  className="group gap-2 border-emerald-500/40 bg-gradient-to-r from-emerald-500/10 to-teal-500/10 text-emerald-600 dark:text-emerald-300 hover:from-emerald-500/20 hover:to-teal-500/20 hover:border-emerald-400/60 hover:text-emerald-700 dark:hover:text-emerald-200 text-base px-8 h-12 transition-all duration-300"
+                >
+                  <PhoneCall className="h-4 w-4 transition-transform duration-300 group-hover:-translate-y-0.5" />
+                  Comms Ops
+                  <span className="ml-1 inline-flex items-center gap-1 rounded-full border border-emerald-400/30 bg-emerald-500/10 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-emerald-600/90 dark:text-emerald-300/90">
+                    <Shield className="h-2.5 w-2.5" />
+                    SMS · Voice
                   </span>
                 </Button>
               </Link>

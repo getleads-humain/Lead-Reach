@@ -1,0 +1,123 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>AgenticMail</title>
+<link rel="icon" type="image/png" href="/branding/agenticmail-logo.png" />
+<link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+
+<!-- ─── Auth gate (shown until master key is entered) ────────────── -->
+<div id="auth" class="auth-gate">
+  <div class="auth-card">
+    <h1><img src="/branding/agenticmail-logo.png" alt="AgenticMail" class="brand-logo" /> AgenticMail</h1>
+    <p>Enter your master key to sign in. The key is stored locally in your browser; we never send it anywhere except to <span class="mono" id="auth-api-url"></span>.</p>
+    <div id="auth-err" class="auth-err" style="display:none"></div>
+    <input id="auth-key" type="password" placeholder="mk_…" autocomplete="off" autofocus />
+    <button class="submit" id="auth-submit">Sign in</button>
+    <p class="mono" style="font-size:12px;color:var(--muted);margin-top:14px">Don't have the master key? Run <code>cat ~/.agenticmail/config.json</code> in your terminal.</p>
+  </div>
+</div>
+
+<!-- ─── App shell ─────────────────────────────────────────────────── -->
+<div class="app" id="app" style="display:none">
+  <!-- Top bar — three-column grid: left chrome, centered search, right buttons. -->
+  <header class="topbar">
+    <div class="topbar-left">
+      <button class="menu-btn" id="menu-btn" title="Menu" data-icon="menu"></button>
+      <div class="brand">
+        <img src="/branding/agenticmail-logo.png" alt="AgenticMail" class="brand-logo" />
+        <span class="brand-name">AgenticMail</span>
+      </div>
+    </div>
+    <div class="search-container">
+      <span class="search-icon" data-icon="search"></span>
+      <input id="search-input" class="search-input" placeholder="Search mail" autocomplete="off" />
+      <span id="search-hint" class="search-hint"></span>
+      <button id="search-clear" class="search-clear-btn" title="Clear (Esc)" data-icon="close"></button>
+    </div>
+    <div class="topbar-right">
+      <!-- Real-time worker activity badges. Populated by SSE; one
+           badge per active dispatcher worker showing what each
+           agent is doing right now (reading, editing, running
+           shell, etc.). Empty when no workers are active.
+
+           The count pill is always rendered first by activity-badges.js
+           when there's at least one worker — gives users a stable
+           "3 active" affordance independent of how many badges fit
+           in the horizontal-scroll viewport. -->
+      <div id="activity-badges-shell" class="activity-badges-shell" hidden>
+        <span id="activity-badges-count" class="activity-badges-count" title="Active agents"></span>
+        <div id="activity-badges" class="activity-badges"></div>
+      </div>
+      <button class="icon-btn" id="sound-toggle-btn" title="Notification sound"></button>
+      <button class="icon-btn" id="refresh-btn" title="Refresh (r)" data-icon="refresh"></button>
+      <button id="profile-btn" class="profile-trigger" title="Account">
+        <span id="profile-avatar"></span>
+      </button>
+    </div>
+    <div id="profile-menu" class="profile-menu">
+      <div id="profile-menu-switcher"></div>
+      <div class="profile-menu-section">Inboxes</div>
+      <div id="profile-menu-list"></div>
+      <div class="profile-menu-divider"></div>
+      <div id="profile-menu-operator-email"></div>
+      <div class="profile-menu-divider"></div>
+      <div class="profile-menu-footer">
+        <a id="signout-link">Sign out</a>
+      </div>
+    </div>
+  </header>
+
+  <!-- Sidebar + content -->
+  <div class="main" id="main">
+    <div class="sidebar-backdrop" id="sidebar-backdrop"></div>
+    <aside class="sidebar" id="sidebar">
+      <button class="compose-btn" id="compose-btn">
+        <span class="compose-icon" data-icon="compose" data-icon-size="22"></span>
+        <span class="compose-text">Compose</span>
+      </button>
+      <div class="folder-list" id="folder-list"></div>
+    </aside>
+
+    <section class="content" id="content">
+      <!-- list-view or message-view is rendered here by the router -->
+      <div class="empty"><div class="big" data-icon="bow" data-icon-size="48"></div>Loading…</div>
+    </section>
+  </div>
+</div>
+
+<!-- ─── Compose modal (Gmail-style bottom-right popup) ───────────── -->
+<div id="compose-bg" class="compose-bg" style="display:none">
+  <div class="compose-modal">
+    <div class="compose-head">
+      <span id="compose-title">New message</span>
+      <button id="compose-close" data-icon="close"></button>
+    </div>
+    <div class="compose-body">
+      <div class="compose-row"><label>From</label><select id="compose-from"></select></div>
+      <div class="compose-row"><label>To</label><input id="compose-to" placeholder="alice@localhost, bob@localhost" /></div>
+      <div class="compose-row"><label>Cc</label><input id="compose-cc" placeholder="(optional)" /></div>
+      <div class="compose-row"><label>Wake</label><input id="compose-wake" placeholder="(optional) names to wake — e.g. alice, bob" /></div>
+      <div class="compose-row"><label>Subject</label><input id="compose-subject" /></div>
+      <textarea id="compose-body" placeholder="Markdown supported: **bold**, *italic*, `code`, ```fenced```, ## headings, lists, tables…"></textarea>
+      <div id="compose-attachments" class="compose-attachments"></div>
+      <input id="compose-file-input" type="file" multiple style="display:none" />
+      <p class="compose-hint">Tip: pass <code class="mono">wake</code> to limit which CC'd agents get a Claude turn. Add <code class="mono">[FINAL]</code> to the subject to close the thread.</p>
+    </div>
+    <div class="compose-foot">
+      <button class="btn-send" id="compose-send">Send</button>
+      <button class="btn-attach icon-btn" id="compose-attach-btn" title="Attach files" data-icon="attachment"></button>
+      <span class="compose-status" id="compose-status"></span>
+      <button class="btn-discard" id="compose-cancel">Discard</button>
+    </div>
+  </div>
+</div>
+
+<div id="toast" class="toast"></div>
+
+<script type="module" src="js/app.js"></script>
+</body>
+</html>

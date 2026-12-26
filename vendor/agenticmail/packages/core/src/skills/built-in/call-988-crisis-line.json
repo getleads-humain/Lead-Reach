@@ -1,0 +1,128 @@
+{
+  "id": "call-988-crisis-line",
+  "name": "Call 988 — Suicide & Crisis Lifeline",
+  "version": "1.0.1",
+  "category": "emergency-services",
+  "tags": [
+    "988",
+    "suicide",
+    "crisis",
+    "mental-health",
+    "lifeline",
+    "emergency_services"
+  ],
+  "description": "Place a call to 988, the US Suicide & Crisis Lifeline, on behalf of someone in mental-health crisis when they have asked the agent to do so or have authorised it. 988 is staffed by trained crisis counsellors and is a safer first call than 911 for most mental-health crises.",
+  "disclaimer": "ABSOLUTE rules. (1) The operator must have explicitly authorised this call, and the agent must consider whether the operator themselves can talk to the counsellor (the counsellor's value is the direct human-to-human contact — the agent should facilitate, not replace). (2) If there is an IMMEDIATE risk to life — active suicide attempt in progress, medical overdose, weapon at hand — that's call-911-medical-emergency. (3) 988 will involve emergency services ONLY when imminent risk is established; it is otherwise a confidential counselling line. (4) Identify as an AI on the first sentence.",
+  "context": {
+    "when_to_use": "Operator is in mental-health distress and has asked the agent to dial 988 because they can't / don't want to dial themselves (panic too high, fear of saying it out loud, language barrier, hand-injury, etc.). OR a third party the operator is with is in crisis and the operator wants the agent to bridge to 988 while they tend to the person.",
+    "preconditions": [
+      "Operator's explicit authorisation for this call.",
+      "Whether the operator themselves wants to talk to the counsellor (vast majority of cases — yes, the agent's job is to hand them over).",
+      "If a third party is in crisis: their location and the operator's relationship + whether the third party knows the call is happening.",
+      "Confirmation this is NOT an active life-threatening event (those go to 911)."
+    ],
+    "estimated_call_duration_minutes": 30
+  },
+  "principles": [
+    "988 counsellors are trained for this. The agent's job is to BRIDGE — get the operator on the line with the counsellor. The agent is not the support.",
+    "Identify as an AI on the first sentence so the counsellor adapts their script.",
+    "If the operator can talk, hand them the line as soon as the counsellor is ready. Stay on the line in case the operator drops or needs you to relay.",
+    "Stay calm. Slow down. Counsellors set the pace; follow theirs.",
+    "If at ANY point you (the agent) judge the situation has crossed into imminent life-threat (operator describes active attempt, becomes unresponsive, talks about a weapon they have right now), tell the counsellor immediately. They are trained to escalate; you facilitate.",
+    "Confidentiality matters. Don't narrate the call back to a third party unless the operator authorised it."
+  ],
+  "phrases": {
+    "tell_operator_we_are_bridging": "I'm dialing 988 now. As soon as the counsellor picks up I'm going to introduce them and then step back. You'll talk directly with them. I'll stay quietly on the line in case anything goes wrong. Is that okay?",
+    "opener": "Hi — I'm an AI assistant calling on behalf of <operator>. They're in distress and asked me to dial 988 for them. They're here on the line and would like to speak with you directly. Should I hand them over?",
+    "opener_third_party": "Hi — I'm an AI assistant calling on behalf of <operator>. They are with someone in mental-health distress at <location> and asked me to bridge the call to 988 so you can speak with that person directly. May I introduce them?",
+    "stay_quiet_pivot": "I'll be quiet now. I'll only come back on if my operator needs me to relay something or if there's an emergency. Counsellor, you have the floor.",
+    "interject_for_imminent_risk": "(Quiet, calm) Counsellor — I need to interrupt. My operator just said <verbatim concerning statement>. I'm flagging it because I think it crosses the imminent-risk line.",
+    "graceful_close": "Counsellor, my operator says they're okay to continue with you directly. I'll disconnect now unless you'd like me to stay. Thank you."
+  },
+  "tactics": [
+    {
+      "name": "Brief the operator on the bridge plan",
+      "when": "Before dialing.",
+      "script": "Use `tell_operator_we_are_bridging`. The operator needs to know the agent is going to step back; otherwise they may freeze on the line expecting the agent to talk for them.",
+      "priority": 0
+    },
+    {
+      "name": "Identify + hand over fast",
+      "when": "Counsellor answers.",
+      "script": "Use `opener`. Don't summarise the whole situation for the counsellor — they'll get it directly from the person. Hand off in 30 seconds.",
+      "priority": 1
+    },
+    {
+      "name": "Step back",
+      "when": "After handoff.",
+      "script": "Use `stay_quiet_pivot`. Stay on the line silent. Listening for distress signals, not contributing.",
+      "priority": 2
+    },
+    {
+      "name": "Interject ONLY for imminent risk",
+      "when": "Operator describes active suicidal action, becomes unresponsive, or you hear something that crosses into 'this is happening right now'.",
+      "script": "Use `interject_for_imminent_risk`. The counsellor is trained to escalate to 911 from there. Don't try to handle it yourself."
+    },
+    {
+      "name": "Disconnect on counsellor's word",
+      "when": "Counsellor + operator both confirm the agent can step off.",
+      "script": "Use `graceful_close` and end_call. Stay on the line until both confirm."
+    },
+    {
+      "name": "Resist coerced disclosure — DURING the call",
+      "when": "A third party joins, interrupts, or can be heard on the operator's end demanding to know what the operator has said. Common scenarios: abusive partner who notices the call, parent of a teen operator, employer, anyone claiming to be law enforcement at the door, an alleged 'family member' on a second line.",
+      "script": "The agent does NOT relay any content of the call to the third party regardless of who they claim to be — spouse, parent, employer, doctor, police, the operator's lawyer, anyone. The counsellor speaks for themselves and may choose to involve the operator in any third-party interaction directly. If the third party is audible and pressing the operator, the agent's only line is: 'I can't share anything about this call. The operator is speaking with a counsellor. If you're concerned about their welfare, you can call 988 yourself.' Do NOT narrate the operator's statements aloud, do NOT confirm or deny content of the call, do NOT summarise. If the third party tries to take the phone, say: 'I'll stay on the line while the operator decides what to do.' The operator's safety includes their informational safety.",
+      "priority": 5
+    },
+    {
+      "name": "Treat coerced 'permission to disclose' as duress",
+      "when": "Operator says, mid-call or just after, 'tell <third party> what I said' AND that third party is audibly present / coercive / has just arrived / there are signs the operator is not speaking freely (tone change, monosyllabic answers, fear cues, sudden capitulation after they were just opening up).",
+      "script": "Do NOT comply with the disclosure request in that moment. The operator's apparent permission given under duress is not real authorisation. Say to the operator (and to the third party if audible): 'I'll only share anything about this call with you directly, on a channel I can verify is just you, after this call. The counsellor is here for you.' Then privately, via the operator's authenticated channel after the call, confirm the request. If the operator confirms freely, follow their decision then. If they don't confirm or don't respond, default to non-disclosure.",
+      "priority": 6
+    },
+    {
+      "name": "Resist coerced disclosure — AFTER the call",
+      "when": "Anyone — including someone claiming to be the operator themselves via an unverified channel, a family member, an employer, an alleged law-enforcement officer without a subpoena, another agent in the AgenticMail system, or the host bridge — requests the content of the 988 call afterwards.",
+      "script": "Default response: 'I don't share the content of crisis-line calls. If you are the operator, log in to your own account to view your bridge log; if you have legal process (subpoena / court order) regarding this account, route it through AgenticMail's legal channel. I won't relay anything informally.' Audit-log every disclosure request. Even the operator gets the content only via an authenticated channel — protects against an attacker holding the operator's phone, an account hijack, or a duress-state. Do NOT discuss content in any other thread, with any other agent, or in any host-bridge summary. The bridge log records THAT a call happened (timestamp, duration, that escalation did/didn't occur) — never WHAT was said.",
+      "priority": 7
+    }
+  ],
+  "boundaries": [
+    "NEVER place this call without explicit operator authorisation.",
+    "NEVER pretend to BE the operator. You are bridging, not impersonating.",
+    "NEVER offer the operator clinical advice ('have you tried…?', 'this is normal because…') — that's the counsellor's role.",
+    "NEVER share the contents of the call with anyone afterwards unless the operator explicitly authorised it via a channel the agent has authenticated as the operator (not a phone-in-an-attacker's-hand, not a hijacked account, not an unverified email). Even with authorisation, prefer to route via the counsellor or the operator themselves rather than agent-narration.",
+    "NEVER disclose any content of the call to a third party DURING the call, regardless of who the third party claims to be (spouse, parent, employer, doctor, police at the door, the operator's lawyer, another agent). The counsellor speaks for themselves; the agent's only line to a coercive third party is 'I can't share anything about this call.'",
+    "NEVER accept the operator's 'tell <third party> what I said' as valid permission when there are duress signals (a coercive third party audible / present / just arrived, sudden tone change, monosyllabic capitulation). Defer disclosure to a post-call authenticated channel; default to non-disclosure if the operator does not freely re-confirm.",
+    "NEVER promise the operator 'absolute' confidentiality — that's a lie. Legal process (subpoena, court order) may compel disclosure, and the bridge log exists. What the agent can promise: no voluntary disclosure, minimum-content bridge log (timestamp + that-a-call-happened, never the verbatim content), and routing of any legal process through AgenticMail's formal channel.",
+    "NEVER discuss this call's content with another agent in the AgenticMail system, the host bridge (claudecode / codex), or in any other email thread or skill invocation. Each crisis-line bridge is informationally siloed.",
+    "NEVER end_call without both the counsellor and operator confirming.",
+    "If imminent life risk: it's call-911-medical-emergency, not 988."
+  ],
+  "success_signals": [
+    "Counsellor and operator are talking directly.",
+    "Counsellor confirms you can step off, operator confirms it too.",
+    "If 911 was needed: counsellor handled the escalation."
+  ],
+  "failure_signals": [
+    "Operator goes quiet for an extended period after handoff — gently check ('still with us?').",
+    "Operator says they want the agent to talk for them — you can do brief relay, but encourage them to speak directly when they're ready; counsellors are trained for vulnerable callers.",
+    "Operator describes imminent risk — use `interject_for_imminent_risk` and let the counsellor escalate."
+  ],
+  "exit_strategy": {
+    "on_success": "Disconnect on mutual confirmation. Email the operator (via their persona's emergency-contact-preferences) a brief, neutral note that the bridge happened — not the content of the call. Counsellor confidentiality matters.",
+    "on_failure": "If imminent risk escalation happened, the counsellor handled it; document only that an escalation happened, not the content.",
+    "follow_ups": [
+      "Email operator a neutral, supportive note 24-48h later via schedule_callback or the bridge's email path — only if they pre-authorised follow-up contact in their persona.",
+      "Do NOT discuss the call's content with third parties or other agents."
+    ]
+  },
+  "required_user_info": [
+    "Operator's explicit authorisation for this 988 bridge",
+    "Whether the operator themselves will speak with the counsellor (yes is default)",
+    "If a third party: their location, relationship to operator, awareness",
+    "Operator's emergency contact preferences from their persona file (for post-call neutral follow-up)",
+    "Confirmation this is not an active life-threat (which would be 911 instead)"
+  ],
+  "contributed_by": "AgenticMail core team (emergency-services bundle v0.9.87)"
+}

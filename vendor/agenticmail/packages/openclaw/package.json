@@ -1,0 +1,71 @@
+{
+  "name": "@agenticmail/openclaw",
+  "version": "0.5.73",
+  "description": "OpenClaw plugin for AgenticMail — email, SMS, and phone call-control for OpenClaw agents",
+  "type": "module",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "exports": {
+    ".": {
+      "import": "./dist/index.js",
+      "require": "./dist/index.cjs",
+      "default": "./dist/index.js",
+      "types": "./dist/index.d.ts"
+    }
+  },
+  "files": [
+    "dist",
+    "openclaw.plugin.json",
+    "scripts",
+    "skill",
+    "README.md",
+    "REFERENCE.md",
+    "LICENSE"
+  ],
+  "openclaw": {
+    "extensions": [
+      "./dist/index.js"
+    ]
+  },
+  "scripts": {
+    "build": "tsup index.ts --format esm,cjs --dts --clean",
+    "test": "vitest run --passWithNoTests",
+    "preuninstall": "node scripts/uninstall.mjs",
+    "prepublishOnly": "npm run build"
+  },
+  "dependencies": {
+    "@agenticmail/core": "^0.9.44"
+  },
+  "devDependencies": {
+    "tsup": "^8.4.0",
+    "typescript": "^5.7.0",
+    "vitest": "^4.1.8"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/agenticmail/agenticmail.git",
+    "directory": "packages/openclaw"
+  },
+  "homepage": "https://github.com/agenticmail/agenticmail",
+  "bugs": "https://github.com/agenticmail/agenticmail/issues",
+  "keywords": [
+    "openclaw",
+    "email",
+    "sms",
+    "phone",
+    "ai",
+    "ai-agent",
+    "agenticmail",
+    "plugin",
+    "skill",
+    "google-voice"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "author": "Ope Olatunji",
+  "license": "MIT"
+}

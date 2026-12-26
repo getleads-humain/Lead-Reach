@@ -1942,3 +1942,22 @@ The first post-fix CodeQL run (18:26Z, a379b5e) confirmed #537/#539/#540/#541 fi
 - #542 js/http-to-file-access @ client.ts:118 — same validated-write flow at its shifted line (the a379b5e #538 dismissal predates this commit's scan, so GitHub opened a new alert number). Dismissed with the same justification; client.ts is untouched by this commit so the dismissal will stick across scans.
 
 Gates: tsc 191/191, lint 119/119.
+
+## 2026-12-27 (cont. 2) — AgenticMail vendored + full comms layer (SMS · voice · self-hosted mail)
+
+**Task:** add github.com/agenticmail/agenticmail so the codebase, platform, serving agents, and platform-dev agents benefit fully (email/SMS/phone-call infrastructure for AI agents).
+
+**Shipped:**
+- `vendor/agenticmail/` — full upstream snapshot, commit `8f9a2ee1` (2026-11-26, MIT), 632 files, `vendor/**` excluded from tsc+eslint so CI ratchets are untouched; `PROVENANCE.md` written per the openmausbot convention.
+- `src/lib/agenticmail/` — typed bridge: client (Bearer mk_/ak_ auth, timeouts, normalized errors), 15-agent registry (account family `lrxam-*`, independent per-agent rate limits mirroring the atomicmail design), credentials (AES-256-GCM sealing identical to the CodeQL-cleared AtomicMailBackup pattern + AGENTICMAIL_AGENT_KEYS_JSON escape hatch), call-skill loader (200+ vendored playbooks, mtime-cached, degrades to empty), actions (status/provision/SMS/calls/email/inbox + EmailOpsLog audit), tools (5 `agenticmail_*` Vellum Core tools).
+- Prisma: `AgentCommsCredential`, `AgentSmsMessage`, `AgentCallMission` (+ EmailOpsLog action comments) — db pushed, client regenerated.
+- Routes: `/api/agenticmail/{status,provision,email/send,inbox,sms/send,sms/messages,voice/call,voice/calls,voice/mission,skills}` — all founder-session-guarded.
+- UI: `/comms-ops` console (status strip, provision-all, SMS composer + feed, voice dialer + mission feed + transcripts, skill library browser) wired to the email-ops session; "Comms Ops" button in the Email Ops header; "Comms Ops" CTA on the landing hero next to Email Ops.
+- Boot: instrumentation registers the tools + a 10-minute mission-refresh loop (env-gated; fully inert when AGENTICMAIL_* unset — clean "not configured" degradation everywhere).
+- Docs: README section, docs/agentic-mail-integration.md (full runbook), .env.example block, consumer-facing integration entry (docs-content), knowledge/playbooks/agentic-mail-comms.md + MANIFEST 1.1.1, DevOps Reference doc in workforce KB technology.ts.
+
+**Fixes during gates:** escaped-backtick typo in the KB template literal; `isError` on all tool execute returns (ToolExecutionResult requires it); router.push instead of window.location (Next lint rule); deferred initial-load effect (react-hooks/set-state-in-effect).
+
+Gates: tsc 191/191 (fresh full run, zero new errors), lint 119/119, prod build exit 0 (comms-ops route live).
+
+**Push note:** GitHub push protection blocked the first push — the upstream test file `packages/core/src/__tests__/outbound-guard.test.ts` and README carry 16+1 inert secret-shaped *test fixtures* (fake Stripe/OpenAI/Anthropic keys, AWS IDs, GitHub tokens, PEM headers) that the detector still pattern-matches. All neutralized to `[REDACTED-test-fixture]` placeholders (documented in vendor/agenticmail/PROVENANCE.md as the only deviation from upstream byte-fidelity); the never-pushed intermediate commits were then collapsed into one clean commit on origin/main.

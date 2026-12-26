@@ -1818,4 +1818,74 @@ OUTREACH_TOOLS_RATE_LIMIT_PER_MINUTE=300`,
       },
     ],
   },
+  // ---------------------------------------------------------------------------
+  // AGENTICMAIL — AGENT COMMS (SMS · VOICE · SELF-HOSTED MAIL)
+  // ---------------------------------------------------------------------------
+  {
+    slug: 'integration-agenticmail',
+    title: 'AgenticMail — Agent Comms (SMS & Voice)',
+    description:
+      'Give every LeadReach AI agent real SMS and agent-driven outbound voice calls over a self-hosted AgenticMail layer — two-way text messaging, call missions with transcripts, and a 200-playbook call-skill library, all programmatically and fully audited.',
+    category: 'Integrations',
+    readTime: '8 min read',
+    lastUpdated: '2026-12-27',
+    blocks: [
+      {
+        type: 'heading',
+        level: 2,
+        content: 'Overview',
+      },
+      {
+        type: 'paragraph',
+        content:
+          'AgenticMail extends the LeadReach workforce beyond email: every one of the 15 AI agents gets its own AgenticMail account with a dedicated SMS-capable number and the ability to place outbound voice calls that the agent itself conducts against a task brief. The layer is self-hosted (the full upstream project is vendored into the repository and deployed with docker-compose), so message and call metadata never leave infrastructure you control. Each agent operates as a separate account with its own API key — which means its own rate-limit bucket, exactly like the dedicated @atomicmail.ai mailboxes.',
+      },
+      {
+        type: 'paragraph',
+        content:
+          'A voice "call mission" is not a robocall: the agent dials a number you authorize, holds a live conversation driven by a mission brief you write (for example, "confirm the 15-minute discovery slot; qualify budget and timeline; book the technical follow-up"), optionally folded together with one of 200+ structured call-skill playbooks — BANT discovery calls, gatekeeper navigation, objection de-escalation, negotiation anchoring, and more. When the agent hits a decision that needs a human, it records an operator query and continues once answered. Every mission returns a transcript that feeds straight back into your lead records.',
+      },
+      {
+        type: 'heading',
+        level: 2,
+        content: 'What you get',
+      },
+      {
+        type: 'list',
+        items: [
+          'Real two-way SMS from per-agent numbers — outbound from the console or programmatically; inbound messages sync into a deduplicated, auditable feed.',
+          'Agent-driven outbound voice calls with live status tracking (dialing → connected → conversing → completed), operator-in-the-loop queries, and transcripts.',
+          'A 200+ playbook call-skill library curated for B2B outreach, browsable from the console and readable by agents mid-task.',
+          'A second, self-hosted mail channel (one account per agent on your own domain) alongside the @atomicmail.ai inboxes.',
+          'A founder-only Comms Ops console at /comms-ops — capability status, one-click account provisioning, an SMS composer, a voice dialer, the mission feed, and the skill library.',
+        ],
+      },
+      {
+        type: 'heading',
+        level: 2,
+        content: 'Setup steps',
+      },
+      {
+        type: 'steps',
+        items: [
+          'Stand up the AgenticMail server from the vendored snapshot (docker compose up -d, or the upstream one-line installer on a dedicated host).',
+          'Configure transports: SMS via 46elks or Google Voice, voice via 46elks or Twilio (POST /sms/setup and POST /phone/transport/setup per the upstream docs).',
+          'Set AGENTICMAIL_API_URL and AGENTICMAIL_API_KEY in the LeadReach environment.',
+          'Open /comms-ops and click "Provision missing" — all 15 agent accounts are minted and their keys sealed (AES-256-GCM) in one pass.',
+          'Verify the status strip shows the server reachable, SMS and phone configured, and 15/15 accounts provisioned.',
+        ],
+      },
+      {
+        type: 'heading',
+        level: 2,
+        content: 'Compliance',
+      },
+      {
+        type: 'callout',
+        variant: 'warning',
+        content:
+          'SMS and outbound calls are consent-governed channels. Only message or dial prospects who opted into that channel for that purpose, honor STOP/opt-out immediately, and follow the regional rules that apply to your leads (TCPA in the US, GDPR/ePrivacy in the EU). The call-skill library\'s own disclaimer is enforced as platform policy: never power mass cold-call campaigns without explicit per-prospect authorization. Every SMS and call mission is audit-logged with agent, content, and outcome.',
+      },
+    ],
+  },
 ];

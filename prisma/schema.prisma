@@ -2165,7 +2165,7 @@ model AtomicMailBackup {
 model EmailOpsLog {
   id        String   @id @default(cuid())
   agentSlug String   @default("system")
-  action    String // send | cycle | cycle-batch | sync | login | logout | login-failed | compose | sync-error
+  action    String // send | cycle | cycle-batch | sync | login | logout | login-failed | compose | sync-error | sms-send | voice-call | agenticmail-send | provision
   summary   String   @default("")
   detail    String? // JSON payload
   status    String   @default("ok") // ok | error | info
@@ -2174,4 +2174,78 @@ model EmailOpsLog {
   @@index([agentSlug, createdAt])
   @@index([action, createdAt])
   @@index([createdAt])
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// AgenticMail comms layer (SMS + agent-driven voice calls + self-hosted mail).
+// Upstream: vendor/agenticmail (see PROVENANCE.md there); bridge code in
+// src/lib/agenticmail/.
+// ─────────────────────────────────────────────────────────────────────────────
+
+// Sealed per-agent AgenticMail API keys (ak_...). The platform mints one
+// AgenticMail agent account per workforce agent (independent rate limits, the
+// same per-agent design as the Atomic Mail mailboxes) and stores each key
+// AES-256-GCM sealed, mirroring the AtomicMailBackup pattern in
+// src/lib/atomicmail/backup.ts.
+
+model AgentCommsCredential {
+  slug          String   @unique
+  agentName     String // AgenticMail account name (lrxam-*)
+  email         String   @default("")
+  cipherText    String // base64(iv).base64(gcm-tag).base64(ciphertext)
+  checksum      String   @default("aes-256-gcm")
+  provisionedAt DateTime
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  @@index([agentName])
+}
+
+// SMS relayed through the AgenticMail SMS layer (46elks / Google Voice / future
+// providers). Outbound rows are written by actions; inbound rows are synced
+// from the server's /sms/messages (deduped on externalId).
+
+model AgentSmsMessage {
+  id         String   @id @default(cuid())
+  agentSlug  String
+  direction  String   @default("outbound") // inbound | outbound
+  toNumber   String
+  fromNumber String   @default("")
+  body       String
+  status     String   @default("sent") // sent | delivered | failed | received | pending
+  externalId String? // AgenticMail sms record id
+  provider   String   @default("agenticmail")
+  error      String?
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+
+  @@index([agentSlug, createdAt])
+  @@index([direction, createdAt])
+  @@index([externalId])
+}
+
+// Voice-call missions (agent-driven outbound calls) tracked across the
+// AgenticMail phone layer. status mirrors upstream PhoneMissionState:
+// draft | approved | dialing | connected | conversing | needs_operator |
+// completed | failed | cancelled.
+
+model AgentCallMission {
+  id            String    @id @default(cuid())
+  agentSlug     String
+  missionId     String // AgenticMail mission id
+  toNumber      String
+  task          String
+  status        String    @default("dialing")
+  skillId       String? // applied call-skill playbook (vendor library)
+  transcript    String? // JSON transcript (fetched on refresh)
+  lastError     String?
+  startedAt     DateTime  @default(now())
+  endedAt       DateTime?
+  lastCheckedAt DateTime  @default(now())
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+
+  @@unique([missionId])
+  @@index([agentSlug, startedAt])
+  @@index([status])
 }

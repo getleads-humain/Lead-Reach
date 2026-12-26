@@ -6350,6 +6350,72 @@ Promotion gates: 95% deploy success rate, 0 critical audit findings, peer review
 When in doubt, ask: *What would a wise, careful, accountable SRE do — and how would they prove it?*
 `,
   },
+  {
+    title: 'AgenticMail Comms Layer — Operations Reference',
+    category: 'Reference',
+    tags: ['agenticmail', 'sms', 'voice', 'phone', 'comms', 'integration', 'runbook'],
+    content: `# AgenticMail Comms Layer — Operations Reference
+
+**Document ID:** REF-TECH-DEVOPS-AGM-001
+**Owner:** DEVOPS_AUTOMATOR (devops-automator)
+**Classification:** Internal · Controlled
+**Since:** 2026-12-27
+
+---
+
+## 1. What this layer is
+
+AgenticMail is the platform's self-hosted **email / SMS / agent-driven voice-call infrastructure for AI agents** (upstream: github.com/agenticmail/agenticmail, MIT, vendored at \`vendor/agenticmail/\` — commit + provenance in \`vendor/agenticmail/PROVENANCE.md\`). It gives every workforce agent:
+
+- **Real SMS send/receive** (providers: 46elks, Google Voice) from per-agent numbers
+- **Agent-driven outbound voice calls** (46elks + Twilio transports, optional realtime OpenAI/Grok voice bridge) tracked as "call missions"
+- **Self-hosted email accounts** on our own domain (Stalwart mail server) — a second, independent mail channel beside the @atomicmail.ai inboxes
+- **A 200+ playbook call-skill library** vendored at \`vendor/agenticmail/packages/core/src/skills/built-in/\` (BANT discovery, gatekeeper handling, objection de-escalation, negotiation anchors…)
+
+## 2. Environment variables
+
+| Variable | Purpose |
+| --- | --- |
+| \`AGENTICMAIL_API_URL\` | Server root (e.g. https://comms.ourdomain.tld) — no trailing \`/api/agenticmail\`; the client appends it |
+| \`AGENTICMAIL_API_KEY\` | Master key (\`mk_…\`) — mints agent accounts, health checks |
+| \`AGENTICMAIL_DEFAULT_AGENT\` | Workforce slug probed for capability status (default: kronos-orchestrator) |
+| \`AGENTICMAIL_BACKUP_KEY\` | Key material sealing per-agent ak_ keys at rest (AES-256-GCM; documented fallback like ATOMICMAIL_BACKUP_KEY) |
+| \`AGENTICMAIL_AGENT_KEYS_JSON\` | Ops escape hatch: {"slug":"ak_…"} mapping that overrides the sealed store |
+| \`AGENTICMAIL_SKILLS_DIR\` | Overrides the vendored call-skill directory |
+| \`AGENTICMAIL_COMMS_LOOP_ENABLED\` | Set 0 to disable the 10-minute call-mission refresh loop |
+
+Unset \`API_URL\`/\`API_KEY\` ⇒ the entire layer degrades to "not configured" (no crashes, no hangs — every route and tool returns a clean message).
+
+## 3. Where the code lives
+
+- \`src/lib/agenticmail/\` — the bridge: \`client.ts\` (typed REST), \`agents.ts\` (15-agent registry, account family \`lrxam-*\`), \`credentials.ts\` (provisioning + AES-256-GCM sealing), \`skills.ts\` (call-skill loader), \`actions.ts\` (all server actions), \`tools.ts\` (workforce tool registration)
+- \`src/app/api/agenticmail/*\` — founder-guarded routes: status, provision, email/send, inbox, sms/send, sms/messages, voice/call, voice/calls, voice/mission, skills
+- \`src/app/comms-ops\` + \`src/components/comms-ops/console.tsx\` — the founder Comms Ops console (SMS + voice + skills browser)
+- Prisma models: \`AgentCommsCredential\` (sealed ak_ keys), \`AgentSmsMessage\` (SMS feed, deduped on externalId), \`AgentCallMission\` (mission tracking; status mirrors upstream PhoneMissionState: draft→approved→dialing→connected→conversing→needs_operator→completed/failed/cancelled)
+
+## 4. Standing operations
+
+1. **Provisioning** — the Comms console's "Provision missing" button mints accounts via master key → \`POST /accounts\` (upstream returns the ak_ key exactly once → sealed immediately). 15 accounts = 15 independent rate-limit buckets.
+2. **Refresh loop** — boot-time instrumentation (17 s after start) registers the \`agenticmail_*\` workforce tools and polls non-terminal missions every 10 minutes; terminal states stop being polled.
+3. **Audit** — every sms-send / voice-call / agenticmail-send / provision lands in the EmailOpsLog ledger (visible in the Email Ops console activity feed).
+4. **CI ratchets** — new code must not raise the tsc 191 / lint 119 baselines (\`.github/baselines.json\`); \`vendor/**\` is excluded from both tsc and eslint, so the snapshot never affects counts.
+
+## 5. Failure modes and responses
+
+| Symptom | First response |
+| --- | --- |
+| Console shows "not configured" | Check AGENTICMAIL_API_URL + _API_KEY in the environment; the server is stood up via \`vendor/agenticmail/docker-compose.yml\` |
+| "unreachable" | \`GET <API_URL>/api/agenticmail/health\` (no auth) — check the container and Stalwart service status |
+| Provision 409 "already exists" | Stale server-side account with no local key: delete it on the AgenticMail server (master DELETE /accounts/:id) or inject the key via AGENTICMAIL_AGENT_KEYS_JSON |
+| SMS "no provider yet" | The agent account needs SMS setup upstream (\`POST /sms/setup\` with 46elks credentials or Google Voice forwarding) |
+| Calls stuck "dialing" | Check the phone transport (\`GET /phone/capabilities\`); mission states refresh on the 10-min loop or the console's Refresh |
+
+## 6. Compliance guardrails (binding)
+
+SMS and outbound calls touch real people on real numbers. Before any send/dial: the prospect must have opted into that channel; regional rules (TCPA in the US, GDPR/ePrivacy in the EU) apply per the regional playbooks in \`knowledge/regions/\`; the call-skill library's own disclaimer is binding — **never power mass cold-call campaigns without explicit per-prospect authorization**. Every message and mission is logged in the audit ledger.
+
+When in doubt, ask: *would this message/call survive being read aloud in a compliance review?*`,
+  },
 ];
 
 

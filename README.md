@@ -179,6 +179,19 @@ Every one of the 15 agents owns a **real, dedicated `@atomicmail.ai` inbox** —
 
 ---
 
+## Agent Comms: SMS & Voice (AgenticMail)
+
+The platform vendors and integrates [AgenticMail](https://github.com/agenticmail/agenticmail) — self-hosted **email, SMS & phone-call infrastructure for AI agents** (upstream snapshot in `vendor/agenticmail`, MIT; full runbook in `docs/agentic-mail-integration.md`) — so the workforce can send and receive real text messages and place agent-driven outbound voice calls, all programmatically:
+
+- **Real SMS** — every workforce agent gets its own AgenticMail account (family `lrxam-*`, 15 accounts = 15 independent rate-limit buckets). Outbound via the console or the `agenticmail_send_sms` tool; inbound syncs into a deduped, auditable feed.
+- **Agent-driven voice calls** — missions dial out, hold the conversation against a task brief, can fold in any of the **200+ vendored call-skill playbooks** (BANT discovery, gatekeeper handling, objection de-escalation, negotiation anchors…), ask the operator mid-call when a human decision is needed, and return transcripts. Statuses refresh automatically (boot-time + 10-minute loop).
+- **A second mail channel** — self-hosted accounts on our own domain (Stalwart), one per agent, beside the @atomicmail.ai inboxes.
+- **The Comms Ops Console (`/comms-ops`)** — founder-only (same session guard as Email Ops): capability status, one-click per-agent account provisioning, SMS composer + feed, voice dialer + mission feed with transcripts, and the call-skill library browser. Reachable from the landing hero and the Email Ops header.
+- **Agent-native tools** — `agenticmail_send_sms`, `agenticmail_start_voice_call`, `agenticmail_call_skills`, `agenticmail_check_inbox`, `agenticmail_call_status` are registered for the workforce at boot; every send/dial is audit-logged. Env-gated: with `AGENTICMAIL_*` unset the whole layer degrades cleanly to "not configured".
+- **Compliance-first** — SMS/calls only to opted-in prospects; the call-skill library's disclaimer (no mass cold-calling without per-prospect authorization) is enforced policy, documented in the SMS & Voice playbook and the DevOps KB.
+
+---
+
 ## Knowledge Base Admin & Auto-Pilot Curation
 
 A 297-document / 4,019-chunk knowledge base powers every agent's research, with a public admin console at `/knowledge`:

@@ -14,7 +14,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import {
   AlertCircle, ArrowDownLeft, ArrowUpRight, BadgeCheck, Inbox, KeyRound, Loader2,
-  LogOut, Mail, MailPlus, Monitor, RefreshCw, Send, ShieldCheck, Zap,
+  LogOut, Mail, MailPlus, Monitor, Phone, RefreshCw, Send, ShieldCheck, Zap,
 } from 'lucide-react';
 
 import { Badge } from '@/components/ui/badge';
@@ -356,6 +356,15 @@ export default function EmailOpsConsole({ session }: { session: ConsoleSession }
           </div>
 
           <div className="ml-auto flex items-center gap-2">
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => router.push('/comms-ops')}
+              title="SMS & voice-call operations for the workforce (AgenticMail)"
+            >
+              <Phone className="h-4 w-4" />
+              <span className="hidden md:inline">Comms Ops</span>
+            </Button>
             <Button
               variant="outline"
               size="sm"
