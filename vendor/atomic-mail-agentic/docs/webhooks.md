@@ -115,7 +115,7 @@ An example body (pretty-printed here; the wire form has no whitespace):
 }
 ```
 
-With the secret `whsec_AwoRGB8mLTQ7QklQV15lbHN6gYiPlp2kq7K5wMfO1dw=` (a test
+With the secret `whsec_••••••••••••` (a redacted test
 value), the compact form of that body was sent with:
 
 ```text

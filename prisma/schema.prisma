@@ -2151,7 +2151,7 @@ model AtomicMailBackup {
   slug          String   @unique
   email         String
   cipherText    String // base64(iv).base64(gcm-tag).base64(ciphertext)
-  checksum      String // sha256 of the plaintext credentials JSON
+  checksum      String // integrity scheme tag ('aes-256-gcm' — GCM tag authenticates; legacy rows: sha256 digest)
   provisionedAt DateTime
   createdAt     DateTime @default(now())
   updatedAt     DateTime @updatedAt

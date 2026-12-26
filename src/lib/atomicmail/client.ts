@@ -72,9 +72,50 @@ function capabilityPath(slug: string): string {
   return join(agentCredentialDir(slug), 'capability.jwt');
 }
 
+/**
+ * Structural validation barrier between untrusted Atomic Mail auth-server
+ * responses and the on-disk credential store. Every value writeSecret
+ * persists must be either (a) a compact JWS/JWE — 3 or 5 dot-separated
+ * base64url segments (session.jwt / capability.jwt) — or (b) the flat
+ * agent-credentials JSON object (primitive fields only), within a sane
+ * size bound. Anything else (control bytes, HTML, oversized blobs, nested
+ * structures) is rejected before it can reach the file system. Hardening
+ * for CodeQL js/http-to-file-access — see worklog 2026-12-27 for the alert
+ * disposition (validated, mode-0600, code-controlled paths).
+ */
+const MAX_PERSISTED_SECRET_BYTES = 64 * 1024;
+const BASE64URL_SEGMENT = /^[A-Za-z0-9_-]+$/;
+
+function persistableSecretString(contents: string): string {
+  if (contents.length === 0 || contents.length > MAX_PERSISTED_SECRET_BYTES) {
+    throw new Error('Refusing to persist empty or oversized secret material.');
+  }
+  const segments = contents.trim().split('.');
+  if (
+    (segments.length === 3 || segments.length === 5) &&
+    segments.every(s => s.length > 0 && BASE64URL_SEGMENT.test(s))
+  ) {
+    return contents; // compact JWT (JWS 3-segment / JWE 5-segment)
+  }
+  if (contents.trim().startsWith('{')) {
+    const parsed = JSON.parse(contents) as Record<string, unknown>;
+    const flat = Object.values(parsed).every(
+      v => v === null || ['string', 'number', 'boolean'].includes(typeof v),
+    );
+    if (!flat) {
+      throw new Error('Credential JSON has nested values — refusing to persist.');
+    }
+    return contents; // flat credentials JSON
+  }
+  throw new Error(
+    'Secret material is neither a compact JWT nor a credentials JSON — refusing to persist.',
+  );
+}
+
 async function writeSecret(path: string, contents: string): Promise<void> {
+  const persistable = persistableSecretString(contents);
   await mkdir(dirname(path), { recursive: true });
-  await writeFile(path, contents, { mode: 0o600 });
+  await writeFile(path, persistable, { mode: 0o600 });
 }
 
 async function tryRead(path: string): Promise<string | undefined> {

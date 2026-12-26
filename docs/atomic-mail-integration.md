@@ -57,7 +57,7 @@ are no longer platform-controlled.
 | Tier | Store | Survives |
 | --- | --- | --- |
 | 1 | `.atomicmail-agents/<slug>/credentials.json` (0600, gitignored) | normal operation, instant reads |
-| 2 | `AtomicMailBackup` table (AES-256-GCM sealed + sha256 checksum) | credential-store wipes |
+| 2 | `AtomicMailBackup` table (AES-256-GCM sealed, tag-authenticated) | credential-store wipes |
 | 3 | **Supabase Storage mirror** (same sealed blob, private bucket over HTTPS 443) | **any local wipe or DB reset — remote, survives environment rebuilds** |
 
 Every provision mirrors to all three tiers; `loadCredentials()` walks the

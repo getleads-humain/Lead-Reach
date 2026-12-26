@@ -14,7 +14,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import {
   AlertCircle, ArrowDownLeft, ArrowUpRight, BadgeCheck, Inbox, KeyRound, Loader2,
-  LogOut, Mail, MailPlus, Monitor, RefreshCw, Search, Send, ShieldCheck, Zap,
+  LogOut, Mail, MailPlus, Monitor, RefreshCw, Send, ShieldCheck, Zap,
 } from 'lucide-react';
 
 import { Badge } from '@/components/ui/badge';

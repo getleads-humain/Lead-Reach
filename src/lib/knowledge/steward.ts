@@ -238,12 +238,26 @@ function saveDocState(state: Record<string, DocStateEntry>): void {
 
 function appendRunRecord(record: StewardRunResult & { docs: StewardDocUpdate[] }): void {
   ensureDir(STEWARD_DIR);
-  // Rotate the ledger if it grows too large (keep it append-friendly).
-  if (fs.existsSync(RUNS_PATH) && fs.statSync(RUNS_PATH).size > MAX_RUN_LEDGER_BYTES) {
-    const rotated = `${RUNS_PATH}.${Date.now().toString(36)}.bak`;
-    fs.renameSync(RUNS_PATH, rotated);
+  // Rotate the ledger if it grows too large (keep it append-friendly). All
+  // size checks and writes go through the file descriptor — never a
+  // check-then-use on the path (CodeQL js/file-system-race, CWE-367). A
+  // concurrent steward run rotating the same file is tolerated via ENOENT.
+  let fd: number | null = fs.openSync(RUNS_PATH, 'a'); // O_CREAT | O_APPEND
+  try {
+    if (fs.fstatSync(fd).size > MAX_RUN_LEDGER_BYTES) {
+      fs.closeSync(fd);
+      fd = null;
+      try {
+        fs.renameSync(RUNS_PATH, `${RUNS_PATH}.${Date.now().toString(36)}.bak`);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+      }
+      fd = fs.openSync(RUNS_PATH, 'a');
+    }
+    fs.appendFileSync(fd as number, `${JSON.stringify(record)}\n`);
+  } finally {
+    if (fd !== null) fs.closeSync(fd);
   }
-  fs.appendFileSync(RUNS_PATH, `${JSON.stringify(record)}\n`);
 }
 
 // ── Persisted state (AgentConfig) ───────────────────────────────────────
@@ -441,7 +455,7 @@ interface ResearchBundle {
 async function researchDocument(title: string, category: string): Promise<ResearchBundle | null> {
   const topic = title
     .replace(/[—–-]\s*(prospecting guide|regional guide|playbook|guide|framework|methodology).*$/i, '')
-    .replace(/[""]/g, '')
+    .replace(/["“”]/g, '')
     .trim();
   const suffix = category === 'region' ? 'B2B market business news' : 'industry trends statistics latest';
   const queries = [

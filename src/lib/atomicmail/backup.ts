@@ -24,7 +24,7 @@
  * docs/atomic-mail-integration.md.
  */
 
-import { createCipheriv, createDecipheriv, createHash, randomBytes, scryptSync } from 'node:crypto';
+import { createCipheriv, createDecipheriv, randomBytes, scryptSync } from 'node:crypto';
 
 import { db } from '@/lib/db';
 
@@ -42,6 +42,14 @@ function backupKey(): Buffer {
 
 interface SealedBackup {
   cipherText: string;
+  /**
+   * Integrity scheme tag ('aes-256-gcm'), not a digest: the GCM auth tag —
+   * verified inside unseal() — IS the integrity check. Legacy rows store a
+   * sha256-of-plaintext digest from an earlier seal format; it is no longer
+   * written or verified (GCM already authenticates the ciphertext, and a
+   * fast digest of secret material is both redundant and a CodeQL
+   * js/insufficient-password-hash finding).
+   */
   checksum: string;
 }
 
@@ -55,7 +63,8 @@ function seal(plaintext: string): SealedBackup {
     cipherText: [iv.toString('base64'), tag.toString('base64'), ciphertext.toString('base64')].join(
       '.',
     ),
-    checksum: createHash('sha256').update(plaintext).digest('hex'),
+    // The GCM auth tag is the integrity check — see SealedBackup.checksum.
+    checksum: 'aes-256-gcm',
   };
 }
 
@@ -65,12 +74,20 @@ function unseal(cipherText: string): string {
   if (!ivB64 || !tagB64 || !ciphertextB64) {
     throw new Error('Malformed credential backup (iv/tag/ciphertext segments missing).');
   }
-  const decipher = createDecipheriv('aes-256-gcm', backupKey(), Buffer.from(ivB64, 'base64'));
-  decipher.setAuthTag(Buffer.from(tagB64, 'base64'));
-  return Buffer.concat([
-    decipher.update(Buffer.from(ciphertextB64, 'base64')),
-    decipher.final(),
-  ]).toString('utf8');
+  try {
+    const decipher = createDecipheriv('aes-256-gcm', backupKey(), Buffer.from(ivB64, 'base64'));
+    decipher.setAuthTag(Buffer.from(tagB64, 'base64'));
+    return Buffer.concat([
+      decipher.update(Buffer.from(ciphertextB64, 'base64')),
+      decipher.final(),
+    ]).toString('utf8');
+  } catch {
+    // final() throws on any bit-flip AND on a wrong ATOMICMAIL_BACKUP_KEY:
+    // GCM authentication failed — which was the old checksum's only job.
+    throw new Error(
+      'Credential backup failed AES-256-GCM authentication (corrupted row or wrong ATOMICMAIL_BACKUP_KEY).',
+    );
+  }
 }
 
 function fullEmail(inboxId: string): string {
@@ -130,11 +147,11 @@ export async function saveCredentialBackup(creds: AgentCredentials): Promise<voi
 export async function findCredentialBackup(slug: string): Promise<AgentCredentials | null> {
   // Tier-2 (local table) is best-effort: on a freshly rebuilt environment the
   // table may be missing — that is exactly when the tier-3 mirror matters.
-  let row: { cipherText: string; checksum: string } | null = null;
+  let row: { cipherText: string } | null = null;
   try {
     row = await db.atomicMailBackup.findUnique({
       where: { slug },
-      select: { cipherText: true, checksum: true },
+      select: { cipherText: true },
     });
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
@@ -143,7 +160,7 @@ export async function findCredentialBackup(slug: string): Promise<AgentCredentia
     );
   }
   if (row) {
-    return unsealVerified(row.cipherText, row.checksum, slug);
+    return unsealVerified(row.cipherText, slug);
   }
   // Tier-2 miss → try the Supabase Storage mirror (survives local DB resets).
   const mirrored = await restoreFromSupabaseStorage(slug);
@@ -180,17 +197,22 @@ export async function findCredentialBackup(slug: string): Promise<AgentCredentia
   return null;
 }
 
-function unsealVerified(
-  cipherText: string,
-  checksum: string,
-  slug: string,
-): AgentCredentials {
-  const plaintext = unseal(cipherText);
-  const actual = createHash('sha256').update(plaintext).digest('hex');
-  if (actual !== checksum) {
-    throw new Error(`Credential backup checksum mismatch for '${slug}' — refusing to use it.`);
+/**
+ * Open a sealed backup and structurally validate the restored credentials.
+ * Integrity is enforced by the GCM auth tag (unseal); this check guards
+ * against restoring a row sealed for a DIFFERENT agent into this slot.
+ */
+function unsealVerified(cipherText: string, slug: string): AgentCredentials {
+  const creds = JSON.parse(unseal(cipherText)) as AgentCredentials;
+  if (typeof creds?.apiKey !== 'string' || creds.apiKey.length === 0) {
+    throw new Error(`Restored credential backup for '${slug}' has no apiKey — refusing to use it.`);
   }
-  return JSON.parse(plaintext) as AgentCredentials;
+  if (creds.agentSlug !== undefined && creds.agentSlug !== slug) {
+    throw new Error(
+      `Restored credential backup is for agent '${creds.agentSlug}', not '${slug}' — refusing to use it.`,
+    );
+  }
+  return creds;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -285,5 +307,5 @@ async function restoreFromSupabaseStorage(slug: string): Promise<AgentCredential
   }
   const row = (await res.json()) as SealedRow;
   if (row?.slug !== slug || !row.cipherText || !row.checksum) return null;
-  return unsealVerified(row.cipherText, row.checksum, slug);
+  return unsealVerified(row.cipherText, slug);
 }
