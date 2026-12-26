@@ -249,6 +249,21 @@ export default function LandingPage() {
                 <Play className="mr-2 h-4 w-4" />
                 Watch Demo
               </Button>
+              {/* Email Ops Console — founder-only agentic mail system (15 dedicated agent inboxes) */}
+              <Link href="/email-ops">
+                <Button
+                  size="lg"
+                  variant="outline"
+                  className="group gap-2 border-violet-500/40 bg-gradient-to-r from-violet-500/10 to-sky-500/10 text-violet-600 dark:text-violet-300 hover:from-violet-500/20 hover:to-sky-500/20 hover:border-violet-400/60 hover:text-violet-700 dark:hover:text-violet-200 text-base px-8 h-12 transition-all duration-300"
+                >
+                  <Mail className="h-4 w-4 transition-transform duration-300 group-hover:-translate-y-0.5" />
+                  Email Ops Console
+                  <span className="ml-1 inline-flex items-center gap-1 rounded-full border border-violet-400/30 bg-violet-500/10 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-violet-600/90 dark:text-violet-300/90">
+                    <Shield className="h-2.5 w-2.5" />
+                    Founder
+                  </span>
+                </Button>
+              </Link>
             </div>
 
             {/* Stats */}

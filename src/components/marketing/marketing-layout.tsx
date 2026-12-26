@@ -3,7 +3,7 @@
 import React, { useState } from 'react';
 import Link from 'next/link';
 import { Button } from '@/components/ui/button';
-import { Zap, Menu, X, Github, Linkedin } from 'lucide-react';
+import { Zap, Menu, X, Github, Linkedin, Mail } from 'lucide-react';
 
 // Custom ORCID icon (not available in lucide-react)
 function OrcidIcon({ className }: { className?: string }) {
@@ -64,6 +64,16 @@ export function MarketingLayout({ children }: { children: React.ReactNode }) {
 
             {/* CTA + Mobile Menu */}
             <div className="flex items-center gap-3">
+              {/* Email Ops Console — founder-only agentic mail system */}
+              <Link href="/email-ops" aria-label="Email Ops Console (founder access)">
+                <Button
+                  variant="outline"
+                  className="group gap-2 border-violet-500/30 bg-gradient-to-r from-violet-500/10 to-sky-500/10 text-violet-600 dark:text-violet-300 hover:from-violet-500/20 hover:to-sky-500/20 hover:border-violet-400/50 hover:text-violet-700 dark:hover:text-violet-200 transition-all duration-300"
+                >
+                  <Mail className="h-4 w-4 transition-transform duration-300 group-hover:-translate-y-0.5" />
+                  <span className="hidden sm:inline text-violet-600 dark:text-violet-300">Email Ops</span>
+                </Button>
+              </Link>
               <Link href="/app">
                 <Button className="bg-emerald-500 hover:bg-emerald-400 text-emerald-950 dark:text-white font-semibold transition-all duration-200 glow-emerald-sm">
                   Launch Platform
@@ -93,6 +103,14 @@ export function MarketingLayout({ children }: { children: React.ReactNode }) {
                   {link.label}
                 </Link>
               ))}
+              <Link
+                href="/email-ops"
+                className="block px-3 py-2 text-sm text-violet-600 dark:text-violet-300 font-medium hover:text-violet-700 dark:hover:text-violet-200 transition-colors flex items-center gap-2"
+                onClick={() => setMobileMenuOpen(false)}
+              >
+                <Mail className="h-3.5 w-3.5" />
+                Email Ops Console &rarr;
+              </Link>
               <Link
                 href="/app"
                 className="block px-3 py-2 text-sm text-emerald-400 font-medium hover:text-emerald-300 transition-colors"
@@ -147,6 +165,15 @@ export function MarketingLayout({ children }: { children: React.ReactNode }) {
                 <li><Link href="/ai-hub" className="text-xs text-muted-foreground hover:text-foreground transition-colors">AI Hub</Link></li>
                 <li><Link href="/pricing" className="text-xs text-muted-foreground hover:text-foreground transition-colors">Pricing</Link></li>
                 <li><Link href="/api-docs" className="text-xs text-muted-foreground hover:text-foreground transition-colors">API</Link></li>
+                <li>
+                  <Link
+                    href="/email-ops"
+                    className="inline-flex items-center gap-1.5 text-xs text-violet-600/80 dark:text-violet-300/80 hover:text-violet-700 dark:hover:text-violet-200 transition-colors"
+                  >
+                    <Mail className="h-3 w-3" />
+                    Email Ops Console
+                  </Link>
+                </li>
               </ul>
             </div>
 

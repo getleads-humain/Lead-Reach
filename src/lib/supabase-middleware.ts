@@ -94,11 +94,14 @@ export async function updateSession(request: NextRequest) {
     '/terms',
     '/health',             // Health check endpoint
     '/knowledge',          // Knowledge base admin UI (preview-accessible)
+    '/email-ops',          // Email Ops Console — has its own founder-only gate
+    '/email-ops/login',    // Founder login for the agentic email workspace
   ];
 
   // API routes that should be accessible without auth
   const publicApiRoutes = [
     '/api/auth',
+    '/api/email-ops/',    // Email Ops Console APIs (founder session checked internally)
     '/api/admin/fix-security',
     '/api/health',                      // API health check
     '/api/prospect-discovery/',   // All prospect discovery endpoints (search, chat, stream, health, convert, deep-analyze, sessions)

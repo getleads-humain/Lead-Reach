@@ -55,6 +55,25 @@ export async function registerNode(): Promise<void> {
     }
   }, 12000); // Wait 12s for DB to be ready
 
+  // ── Agentic Email Operations loop ────────────────────────────
+  // Keeps every agent's dedicated @atomicmail.ai inbox warm and active:
+  // syncs live mail every 20 minutes and runs the next agent's
+  // autonomous mail routine (round-robin, per-account quotas).
+  setTimeout(async () => {
+    try {
+      if ((process.env.EMAIL_OPS_LOOP_ENABLED ?? '1') === '0') {
+        console.log('[Instrumentation] Email Ops background loop disabled via EMAIL_OPS_LOOP_ENABLED=0');
+        return;
+      }
+      const { startEmailOpsLoop, emailOpsBootLog } = await import('@/lib/email-ops/loop');
+      const interval = Number(process.env.EMAIL_OPS_LOOP_INTERVAL_MS) || 20 * 60 * 1000;
+      startEmailOpsLoop(interval);
+      await emailOpsBootLog();
+    } catch (error) {
+      console.warn('[Instrumentation] Email Ops loop failed to start (non-fatal):', error);
+    }
+  }, 15000); // after the ops loop, so the workforce tables exist
+
   // ── Auto-start crawl4ai ────────────────────────────────────
   setTimeout(async () => {
     try {

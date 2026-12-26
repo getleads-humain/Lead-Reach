@@ -15,6 +15,7 @@ import {
   Briefcase, Filter, ArrowRight, Loader2, CheckCircle2, Lightbulb,
 } from 'lucide-react';
 import { AIActivateButton } from '@/components/ai-activate/ai-activate-button';
+import Link from 'next/link';
 
 const AI_CAPABILITIES = [
   {
@@ -360,10 +361,23 @@ export function AIActivationHub() {
             Try any feature with a realistic demo payload — no setup required.
           </p>
         </div>
-        <Badge variant="secondary" className="gap-1">
-          <Sparkles className="h-3 w-3" />
-          Powered by GLM-4.6
-        </Badge>
+        <div className="flex items-center gap-3 shrink-0">
+          {/* Email Ops Console — founder-only agentic mail system */}
+          <Link href="/email-ops" aria-label="Email Ops Console (founder access)">
+            <Button
+              variant="outline"
+              size="sm"
+              className="group gap-2 border-violet-500/30 bg-gradient-to-r from-violet-500/10 to-sky-500/10 text-violet-600 dark:text-violet-300 hover:from-violet-500/20 hover:to-sky-500/20 hover:border-violet-400/50 hover:text-violet-700 dark:hover:text-violet-200 transition-all duration-300"
+            >
+              <Mail className="h-3.5 w-3.5 transition-transform duration-300 group-hover:-translate-y-0.5" />
+              <span className="hidden sm:inline text-violet-600 dark:text-violet-300">Email Ops Console</span>
+            </Button>
+          </Link>
+          <Badge variant="secondary" className="gap-1">
+            <Sparkles className="h-3 w-3" />
+            Powered by GLM-4.6
+          </Badge>
+        </div>
       </div>
 
       {/* Search + filter */}

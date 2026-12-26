@@ -1,6 +1,26 @@
 ---
 Task ID: 1
 Agent: Main Agent
+Task: Atomic Mail apiKey-loss recovery (15 fresh inboxes) + founder-only Email Ops Console
+
+Work Log:
+- Ground truth on the 15 listed addresses: REAL registered accounts (verified live 2026-12-24) — NOT placeholders; live re-probe returned 409 "Username is already taken", proving the leadreach-* accounts exist server-side, but their per-agent apiKeys lived only in the gitignored .atomicmail-agents/ store lost to the sandbox rebuild (login requires exactly that key)
+- Re-issued all 15 dedicated inboxes under the lr-<name>@atomicmail.ai family (src/lib/atomicmail/agents.ts, provenance comment + old→new mapping in docs): re-provisioned 15/15 in one budgeted run, re-verified cross-agent delivery end-to-end (lr-prometheus → lr-kronos: sent, delivered, read, marked seen in 3 seconds)
+- Prisma: added EmailOpsAdmin / EmailOpsSession / AgentMailboxState / CachedEmail / EmailOpsLog models (scrypt-hashed founder credentials, revocable server-side sessions, per-agent quota counters, message cache, audit ledger)
+- Founder auth layer (src/lib/email-ops/auth.ts): dedicated admin-leadreach / Khyati@2012 gate (EMAIL_CONSOLE_* env overridable), scrypt hashing, HttpOnly 256-bit session cookies (sha256-at-rest, 12h sliding), 5-fails/15-min lockout, full audit trail
+- Mail sync engine (sync.ts): JMAP → CachedEmail pull per agent (isolated failures, concurrency-capped), outbound caching, full-body hydration on open, quota usage tracking against the 100/day per-account ceiling
+- Agentic mail-ops engine (agent-ops.ts): all 15 agents READ their own inbox (triage) and SEND real operational email from their OWN account — daily ops report, executive directives, market intel, QA gates, security advisories, finance digests, knowledge stewardship — every routine grounded in live platform telemetry (workforce tasks, knowledge corpus, CI baselines), per-subject/day de-dup for quota hygiene
+- Background loop (loop.ts + instrumentation): every 20 min sync all inboxes (keeps 1h PoW sessions warm) + run next agent routine round-robin; toggleable via EMAIL_OPS_LOOP_ENABLED
+- API surface /api/email-ops/*: login/logout/session, mailboxes, messages (list + mark-seen), message body, sync (one/all), compose (founder sends from any agent mailbox), agent-cycle (next/all/one), overview (stats + activity)
+- Email Ops Console UI at /email-ops (dark mission-control design on the platform's pitch-black + emerald system): Command Center (KPI cards, 15-mailbox grid, live activity ledger), agent inbox views (threads, reading pane, per-agent sync/routine), founder compose dialog, per-agent quota meters, 45s polling
+- Fixed the codebase-wide @theme-inline dark-token pitfall for the console via a scoped .email-ops-dark CSS patch block; fixed Radix ScrollArea display:table width blowout ([&>viewport>div]:!block); 4 VLM design-review iterations to production-grade
+- Verified: 9/9 end-to-end checks (redirect, 401 wrong creds, login, console render, 15 mailboxes, threads, overview, dedupe, 401 API); seed run: 15/15 autonomous routines sent real mail, 26 inbound cached; tsc 191/191 and eslint 119/119 — zero new errors vs CI ratchet baselines
+
+Key Files: src/lib/atomicmail/agents.ts, src/lib/email-ops/{auth,guard,sync,agent-ops,loop,agent-meta}.ts, src/app/api/email-ops/**, src/app/email-ops/{page,login/page}.tsx, src/components/email-ops/console.tsx, prisma/schema.prisma, scripts/email-ops-seed.ts, scripts/verify-email-ops.sh, docs/atomic-mail-integration.md, knowledge/integrations/atomic-mail.md, src/app/globals.css, src/instrumentation-node.ts, src/lib/supabase-middleware.ts, .env, .env.example
+
+---
+Task ID: 1
+Agent: Main Agent
 Task: Integrate Live Lead Enrichment & Super Hot Tier Upgrade Pipeline
 
 Work Log:
@@ -1817,3 +1837,17 @@ WHAT WAS DONE:
 - CI RATCHETS: tsc 191/191 (fixed 3 new BigInt-literal errors: ES2017 target needs BigInt(0) not 0n), lint 119/119 — PASS via node scripts/ci-ratchet.mjs.
 
 GATES: per-account quota model = 100 msgs/day + 100 recipients/day + 100 auth req/180 s + 100 MB storage PER AGENT (never shared); credentials 0600 + gitignored; inbound mail treated as untrusted input; vendored files unmodified (license compliance); API keys redacted in all diagnostics.
+
+## 2026-12-26 — Email Ops Console access points: landing hero CTA, marketing chrome, app sidebar, AI Hub
+
+CONTEXT: user asked for a dedicated button on the landing page (and anywhere else required) to access the /email-ops founder-only console built earlier (68b982f). The console route was reachable only by URL.
+
+WHAT WAS DONE:
+- LANDING HERO (src/app/page.tsx): dedicated "Email Ops Console" button as the third hero CTA beside Start Free Trial / Watch Demo — mail icon + FOUNDER pill badge, violet→sky gradient outline styling distinct from the emerald primary CTAs; links to /email-ops (public route, founder gate handles auth).
+- MARKETING CHROME (src/components/marketing/marketing-layout.tsx — covers all 16 marketing pages): desktop header "Email Ops" button next to Launch Platform (icon-only <sm, label ≥sm), mobile menu "Email Ops Console →" entry, and a violet Product-column footer link.
+- APP SIDEBAR (src/components/layout/sidebar.tsx): "Email Ops Console" entry in a new Internal Tools section beside Knowledge Base Admin — dashed violet pill, mail + lock icons, opens /email-ops in a new tab; renders icon-only with tooltip when the sidebar is collapsed (KB Admin stays hidden when collapsed, as before).
+- AI HUB (src/components/ai-activate/ai-activation-hub.tsx): header button next to the GLM badge — /ai-hub is an isolated page (no sidebar/marketing chrome), so it needed its own entry point.
+- THEME CORRECTNESS (found via visual QA): the codebase's global `.dark span:not([class*="text-"])` rule was washing the label spans to near-white, and dark-mode violet-300 classes were invisible on the light sidebar; fixed by putting explicit text-* color classes on every label span and using text-violet-600 dark:text-violet-300 pairs (readable in both themes, verified pixel-level in light mode and via VLM in dark mode).
+- VERIFICATION: prod build + real browser pass — landing SSR contains all email-ops links; authenticated /app sidebar and /ai-hub both contain the entry (temp Supabase test user created via admin API for the check, then deleted); /email-ops founder gate renders and functions; tsc 191/191 + eslint 119/119, zero new errors vs ratchet.
+
+GATES: no new public auth surface (console still gated by the founder login); buttons are links only; throwaway verification scripts and the test auth user were removed after the check.

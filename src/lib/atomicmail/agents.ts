@@ -2,7 +2,7 @@
  * Atomic Mail — Agent Mailbox Registry
  * =====================================
  * Maps every Lead-Reach workforce agent to its OWN dedicated Atomic Mail
- * account (username → `leadreach-<name>@atomicmail.ai`).
+ * account (username → `lr-<name>@atomicmail.ai`).
  *
  * DESIGN GUARANTEE — independent rate limits:
  * Each agent registers a SEPARATE Atomic Mail account with its OWN API key
@@ -14,6 +14,19 @@
  * There is NO shared credential, NO shared token, and NO shared bucket
  * between any two agents — an agent's email capability is never throttled
  * by, or dependent on, another agent's usage.
+ *
+ * PROVENANCE (2026-12-26): the original 2026-12-24 provisioning used the
+ * `leadreach-<name>` username family and was verified live end-to-end
+ * (cross-agent delivery, 15/15). Those accounts — and therefore those exact
+ * `leadreach-<name>@atomicmail.ai` addresses — still exist on the Atomic
+ * Mail service, but their per-agent apiKeys were held only in the sandbox
+ * credential store (gitignored, mode 0600) which was lost when the dev
+ * environment was rebuilt; Atomic Mail signup returns 409 "username is
+ * already taken" for that family, and login requires the lost key. Fresh
+ * accounts were therefore re-issued under the `lr-<name>` family so every
+ * agent's mailbox remains fully controlled and independently rate-limited
+ * by the platform. Old→new mapping is documented in
+ * docs/atomic-mail-integration.md.
  */
 
 export interface AgentMailboxSpec {
@@ -28,7 +41,7 @@ export interface AgentMailboxSpec {
 }
 
 function mailbox(slug: string, name: string, purpose: string): AgentMailboxSpec {
-  const username = `leadreach-${name}`;
+  const username = `lr-${name}`;
   return {
     slug,
     username,

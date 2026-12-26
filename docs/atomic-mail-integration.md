@@ -33,28 +33,41 @@ untouched — the requirement of "personalized and full rate limit capability,
 not dependent in any sense on other agents" is satisfied at account level, not
 by sharding one shared account.
 
-## Mailboxes provisioned (2026-12-24, 15/15 live)
+## Mailboxes provisioned (re-issued 2026-12-26, 15/15 live)
+
+**Incident & re-issue (2026-12-26):** the original 2026-12-24 provisioning
+(`leadreach-<name>@atomicmail.ai`, 15/15 live, cross-agent delivery verified)
+still exists as real accounts on the Atomic Mail service, but the per-agent
+API keys were held only in the gitignored `.atomicmail-agents/` credential
+store of the previous dev sandbox, which was rebuilt — and Atomic Mail login
+requires exactly that lost key (re-signup returns `409 Username is already
+taken`). All 15 inboxes were therefore **re-issued** under the
+`lr-<name>@atomicmail.ai` family (old `leadreach-*` addresses remain held by
+the orphaned accounts and can still receive mail, but are no longer
+platform-controlled). Re-verified end-to-end: cross-agent delivery
+(lr-prometheus → lr-kronos) delivered, read and marked seen in 3 seconds;
+one full autonomous mail cycle ran 15/15 real sends.
 
 | Agent | Inbox |
 | --- | --- |
-| prometheus-ceo | leadreach-prometheus@atomicmail.ai |
-| kronos-orchestrator | leadreach-kronos@atomicmail.ai |
-| market-strategist | leadreach-market@atomicmail.ai |
-| content-architect | leadreach-content@atomicmail.ai |
-| media-buyer | leadreach-media@atomicmail.ai |
-| sales-engine | leadreach-sales@atomicmail.ai |
-| core-architect | leadreach-architect@atomicmail.ai |
-| feature-developer | leadreach-developer@atomicmail.ai |
-| qa-tester | leadreach-qa@atomicmail.ai |
-| devops-automator | leadreach-devops@atomicmail.ai |
-| cyber-guardian | leadreach-cyber@atomicmail.ai |
-| cfo-ledger | leadreach-cfo@atomicmail.ai |
-| compliance-legal | leadreach-compliance@atomicmail.ai |
-| synthetic-hr | leadreach-hr@atomicmail.ai |
-| knowledge-steward | leadreach-mnemosyne@atomicmail.ai |
+| prometheus-ceo | lr-prometheus@atomicmail.ai |
+| kronos-orchestrator | lr-kronos@atomicmail.ai |
+| market-strategist | lr-market@atomicmail.ai |
+| content-architect | lr-content@atomicmail.ai |
+| media-buyer | lr-media@atomicmail.ai |
+| sales-engine | lr-sales@atomicmail.ai |
+| core-architect | lr-architect@atomicmail.ai |
+| feature-developer | lr-developer@atomicmail.ai |
+| qa-tester | lr-qa@atomicmail.ai |
+| devops-automator | lr-devops@atomicmail.ai |
+| cyber-guardian | lr-cyber@atomicmail.ai |
+| cfo-ledger | lr-cfo@atomicmail.ai |
+| compliance-legal | lr-compliance@atomicmail.ai |
+| synthetic-hr | lr-hr@atomicmail.ai |
+| knowledge-steward | lr-mnemosyne@atomicmail.ai |
 
-Verified end-to-end: cross-agent delivery test (prometheus → kronos) sent,
-delivered, read, and marked seen within 2 seconds.
+Verified end-to-end (2026-12-26 re-issue): cross-agent delivery test
+(prometheus → kronos) sent, delivered, read, and marked seen in 3 seconds.
 
 ## What the superpowers are, and where they live
 
@@ -129,3 +142,27 @@ delivered, read, and marked seen within 2 seconds.
   `vendor/atomic-mail-agentic/PROVENANCE.md` and update the commit table.
 - License compliance: upstream MIT `LICENSE` is vendored unmodified; do not
   modify files under `vendor/` — Lead-Reach code lives in `src/lib/atomicmail/`.
+
+
+## Email Ops Console (founder-only)
+
+A dedicated admin workspace for the agentic email system lives at **`/email-ops`**
+(login: `/email-ops/login`) — reachable only with the founder credentials
+(`EMAIL_CONSOLE_USERNAME` / `EMAIL_CONSOLE_PASSWORD`; scrypt-hashed in the
+`EmailOpsAdmin` table, brute-force rate-limited 5 fails / 15 min, every attempt
+audited). What it shows:
+
+- **Command Center** — all 15 dedicated inboxes with live sync state, unread
+  counts, INDEPENDENT per-agent quota meters, and the full activity ledger
+  ("what's cooking under the email hood").
+- **Agent inboxes** — real message threads per agent (inbound + outbound),
+  reading pane, per-agent sync and per-agent routine triggers.
+- **Agentic mail engine** — every agent autonomously reads its own inbox and
+  sends real operational email (digests, reports, approvals) grounded in live
+  platform telemetry; a background loop (`EMAIL_OPS_LOOP_*`, default 20 min)
+  keeps sessions warm and cycles agents round-robin with per-subject/day
+  de-duplication. Founder can also compose from any agent's mailbox.
+
+Surfaces: `src/lib/email-ops/` (auth, sync, agent-ops, loop, metadata),
+`src/app/api/email-ops/*`, `src/components/email-ops/console.tsx`. Seeding:
+`npx tsx scripts/email-ops-seed.ts` (idempotent).

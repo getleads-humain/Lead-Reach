@@ -294,9 +294,38 @@ export function Sidebar() {
         </div>
       )}
 
-      {/* Knowledge Base Admin — internal tool */}
-      {!sidebarCollapsed && (
-        <div className="px-2 pb-1">
+      {/* Internal Tools — founder & operator surfaces */}
+      <div className="px-2 pb-1 space-y-1">
+        {/* Email Ops Console — founder-only agentic mail system (15 agent inboxes) */}
+        <Tooltip delayDuration={0}>
+          <TooltipTrigger asChild>
+            <Link
+              href="/email-ops"
+              target="_blank"
+              aria-label="Email Ops Console"
+              className={cn(
+                'flex items-center gap-2.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors text-violet-600 dark:text-violet-300/90 hover:text-violet-700 dark:hover:text-violet-200 hover:bg-violet-500/10 border border-dashed border-violet-400/40 dark:border-violet-500/30 hover:border-violet-500/60 dark:hover:border-violet-400/50',
+                sidebarCollapsed && 'justify-center px-2 py-2'
+              )}
+            >
+              <Mail className="h-3.5 w-3.5 shrink-0" />
+              {!sidebarCollapsed && (
+                <>
+                  <span className="truncate text-violet-600 dark:text-violet-300/90">Email Ops Console</span>
+                  <Lock className="ml-auto h-3 w-3 text-muted-foreground/50" />
+                </>
+              )}
+            </Link>
+          </TooltipTrigger>
+          {sidebarCollapsed && (
+            <TooltipContent side="right" className="bg-popover border-border">
+              Email Ops Console — founder only
+            </TooltipContent>
+          )}
+        </Tooltip>
+
+        {/* Knowledge Base Admin */}
+        {!sidebarCollapsed && (
           <Link
             href="/knowledge"
             target="_blank"
@@ -305,8 +334,8 @@ export function Sidebar() {
             <Database className="h-3.5 w-3.5" />
             <span className="truncate">Knowledge Base Admin</span>
           </Link>
-        </div>
-      )}
+        )}
+      </div>
 
       {/* Collapse Toggle + Theme Toggle */}
       <div className="border-t border-sidebar-border p-2 space-y-1">

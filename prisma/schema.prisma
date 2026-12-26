@@ -8,46 +8,46 @@ datasource db {
 }
 
 model Campaign {
-  id          String   @id @default(cuid())
-  name        String
-  description String?
-  status      String   @default("active") // active, paused, completed, archived
-  targetIndustry String?
-  targetLocation String?
+  id                String      @id @default(cuid())
+  name              String
+  description       String?
+  status            String      @default("active") // active, paused, completed, archived
+  targetIndustry    String?
+  targetLocation    String?
   targetCompanySize String?
-  targetCriteria String? // JSON string of ICP criteria
-  searchKeywords String? // Explicit main search keywords (drives lead discovery)
-  leadsFound  Int      @default(0)
-  leadsQualified Int   @default(0)
-  leadsContacted Int   @default(0)
-  leadsResponded Int   @default(0)
-  createdAt   DateTime @default(now())
-  updatedAt   DateTime @updatedAt
-  leads       Lead[]
-  tasks       AgentTask[]
+  targetCriteria    String? // JSON string of ICP criteria
+  searchKeywords    String? // Explicit main search keywords (drives lead discovery)
+  leadsFound        Int         @default(0)
+  leadsQualified    Int         @default(0)
+  leadsContacted    Int         @default(0)
+  leadsResponded    Int         @default(0)
+  createdAt         DateTime    @default(now())
+  updatedAt         DateTime    @updatedAt
+  leads             Lead[]
+  tasks             AgentTask[]
 }
 
 model Lead {
-  id            String   @id @default(cuid())
-  campaignId    String
-  campaign      Campaign @relation(fields: [campaignId], references: [id], onDelete: Cascade)
+  id         String   @id @default(cuid())
+  campaignId String
+  campaign   Campaign @relation(fields: [campaignId], references: [id], onDelete: Cascade)
 
   // ── Unified Lead Type (company | person | place) ─────────────────────────
   // Allows the platform to represent multi-type leads: companies, individual
   // decision-makers (directors, C-suite), and physical places (POIs from OSM
   // or Google Maps). Legacy leads default to "company" for backward compat.
-  leadType      String   @default("company") // company, person, place
+  leadType    String  @default("company") // company, person, place
   // Common display name (company name, full person name, or place name)
-  displayName   String?
+  displayName String?
 
   // Company Info
-  companyName   String
-  legalName     String?
-  website       String?
-  industry      String?
-  subIndustry   String?
-  sicCode       String?
-  naicsCode     String?
+  companyName String
+  legalName   String?
+  website     String?
+  industry    String?
+  subIndustry String?
+  sicCode     String?
+  naicsCode   String?
 
   // Location
   hqAddress     String?
@@ -61,53 +61,53 @@ model Lead {
   // Place classification — "neighborhood", "business district", "commercial strip", etc.
   placeType     String?
   // Raw OSM tags (JSON object) — preserved for full fidelity of OSM data
-  osmTags       String?  // JSON object of OSM tags
+  osmTags       String? // JSON object of OSM tags
 
   // Contact Info
-  phoneMain     String?
-  phoneDirect   String?
-  generalEmail  String?
-  supportEmail  String?
+  phoneMain    String?
+  phoneDirect  String?
+  generalEmail String?
+  supportEmail String?
 
   // Key People
-  ceoName       String?
-  ceoEmail      String?
-  keyContactName  String?
-  keyContactTitle String?
-  keyContactEmail  String?
+  ceoName           String?
+  ceoEmail          String?
+  keyContactName    String?
+  keyContactTitle   String?
+  keyContactEmail   String?
   // ── Person-type lead fields ─────────────────────────────────────────────
   // Used when leadType = "person". Populated from OpenCorporates directors,
   // SEC EDGAR DEF 14A officers, or scraped employee directories.
-  personFullName  String?
-  jobTitle      String?
-  currentCompany String?
-  personEmail   String?
-  personPhone   String?
+  personFullName    String?
+  jobTitle          String?
+  currentCompany    String?
+  personEmail       String?
+  personPhone       String?
   linkedinPersonUrl String?
 
   // Firmographics
-  employeeCount String?
-  revenueEstimate String?
-  foundingYear  String?
-  ownershipType String?
+  employeeCount        String?
+  revenueEstimate      String?
+  foundingYear         String?
+  ownershipType        String?
   // ── BANT qualification (persisted by Enrich "BANT" task & Live Enrich Phase 2) ──
-  bantBudget    String?  // low | medium | high | unknown + evidence
-  bantAuthority String?  // decision-maker | influencer | end-user | unknown
-  bantNeed      String?  // pain-point hypothesis
-  bantTimeline  String?  // immediate | quarter | 6months | exploratory
-  bantSummary   String?  // overall BANT insight + talking points
+  bantBudget           String? // low | medium | high | unknown + evidence
+  bantAuthority        String? // decision-maker | influencer | end-user | unknown
+  bantNeed             String? // pain-point hypothesis
+  bantTimeline         String? // immediate | quarter | 6months | exploratory
+  bantSummary          String? // overall BANT insight + talking points
   // ── Verified registry fields (OpenCorporates / SEC EDGAR) ───────────────
-  registryJurisdiction String?  // e.g., "us_de", "gb_eng"
-  registryStatus       String?  // active, dissolved, etc.
+  registryJurisdiction String? // e.g., "us_de", "gb_eng"
+  registryStatus       String? // active, dissolved, etc.
   incorporationDate    DateTime?
-  registrySource       String?  // opencorporates, sec_edgar, companies_house
+  registrySource       String? // opencorporates, sec_edgar, companies_house
   // ── Financial KPIs (yfinance / SEC EDGAR) ───────────────────────────────
-  ticker        String?
-  marketCap     String?  // stored as string for arbitrary precision
-  peRatio       Float?
-  revenueTtm    String?
-  sector        String?
-  fiveYearGrowth Float?  // percentage, e.g., 12.5 = 12.5%
+  ticker               String?
+  marketCap            String? // stored as string for arbitrary precision
+  peRatio              Float?
+  revenueTtm           String?
+  sector               String?
+  fiveYearGrowth       Float? // percentage, e.g., 12.5 = 12.5%
 
   // Digital
   linkedinUrl   String?
@@ -119,40 +119,40 @@ model Lead {
   // Arbitrary metrics computed by data source channels (e.g.,
   // {"distance_to_downtown_km": 2.3, "hiring_score": 7,
   //  "news_mention_count_30d": 14, "insider_buying_ratio": 0.78})
-  customKpis    String?
+  customKpis String?
 
   // Qualification
-  leadScore     Int      @default(0)
-  leadTier      String   @default("unqualified") // hot, warm, cold, unqualified
-  firmographicScore Int  @default(0)
-  intentScore   Int      @default(0)
-  reachabilityScore Int @default(0)
-  strategicScore Int     @default(0)
-  dataCompleteness Int  @default(0)
+  leadScore         Int    @default(0)
+  leadTier          String @default("unqualified") // hot, warm, cold, unqualified
+  firmographicScore Int    @default(0)
+  intentScore       Int    @default(0)
+  reachabilityScore Int    @default(0)
+  strategicScore    Int    @default(0)
+  dataCompleteness  Int    @default(0)
 
   // Pipeline
-  stage         String   @default("new") // new, enriched, qualified, contacted, engaged, negotiating, closed_won, closed_lost, nurture
+  stage           String    @default("new") // new, enriched, qualified, contacted, engaged, negotiating, closed_won, closed_lost, nurture
   lastContactDate DateTime?
-  nextFollowUp  DateTime?
-  notes         String?
+  nextFollowUp    DateTime?
+  notes           String?
 
   // Discovery
-  sources       String?  // JSON array of discovery sources
-  discoveredAt  DateTime @default(now())
-  enrichedAt    DateTime?
-  qualifiedAt   DateTime?
-  contactedAt   DateTime?
+  sources      String? // JSON array of discovery sources
+  discoveredAt DateTime  @default(now())
+  enrichedAt   DateTime?
+  qualifiedAt  DateTime?
+  contactedAt  DateTime?
 
-  createdAt     DateTime @default(now())
-  updatedAt     DateTime @updatedAt
-  outreach      Outreach[]
+  createdAt DateTime   @default(now())
+  updatedAt DateTime   @updatedAt
+  outreach  Outreach[]
 
   // ── Revenue Lifecycle OS ────────────────────────────────────────────────
   // Canonical account this lead belongs to (identity-resolved by Gatekeeper).
   // A Lead is the *prospecting manifestation* of an account/person at a point
   // in time; the Account is the durable customer identity.
-  accountId     String?
-  account       Account? @relation("LeadAccounts", fields: [accountId], references: [id])
+  accountId String?
+  account   Account? @relation("LeadAccounts", fields: [accountId], references: [id])
 }
 
 // ════════════════════════════════════════════════════════════════════════════
@@ -166,7 +166,7 @@ model Lead {
 // LifecycleEvent so timelines/scores/dashboards are rebuildable (event-first).
 
 model Account {
-  id            String   @id @default(cuid())
+  id            String    @id @default(cuid())
   name          String
   // Canonical dedup key: normalized website domain (Gatekeeper resolves identity)
   domain        String?
@@ -177,9 +177,9 @@ model Account {
   // Lifecycle phase (state machine in src/lib/lifecycle/state-machine.ts):
   // prospect | onboarding | activating | adopting | value_delivered | renewing
   // | expanded | churned | opted_out | won_back
-  state         String   @default("prospect")
-  tier          String?  // launchpad, scout, command, closer, enterprise
-  mrr           Float    @default(0)
+  state         String    @default("prospect")
+  tier          String? // launchpad, scout, command, closer, enterprise
+  mrr           Float     @default(0)
   renewalDate   DateTime?
   // Account hierarchy (parent/child subsidiaries)
   parentId      String?
@@ -188,20 +188,20 @@ model Account {
   // Lead that became this account (Relay handoff) + all linked prospecting leads
   sourceLeadId  String?
   notes         String?
-  createdAt     DateTime @default(now())
-  updatedAt     DateTime @updatedAt
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
 
-  leads         Lead[]    @relation("LeadAccounts")
-  people        Person[]
-  opportunities Opportunity[]
-  contracts     Contract[]
-  onboardingPlan OnboardingPlan?
-  outcomes      Outcome[]
-  productEvents ProductEvent[]
-  supportCases  SupportCase[]
-  healthSnapshots CustomerHealthSnapshot[]
-  events        LifecycleEvent[] @relation("AccountEvents")
-  consents      ConsentRecord[]
+  leads                 Lead[]                   @relation("LeadAccounts")
+  people                Person[]
+  opportunities         Opportunity[]
+  contracts             Contract[]
+  onboardingPlan        OnboardingPlan?
+  outcomes              Outcome[]
+  productEvents         ProductEvent[]
+  supportCases          SupportCase[]
+  healthSnapshots       CustomerHealthSnapshot[]
+  events                LifecycleEvent[]         @relation("AccountEvents")
+  consents              ConsentRecord[]
   decisionLedgerEntries DecisionLedgerEntry[]
 
   @@unique([domain])
@@ -209,584 +209,584 @@ model Account {
 }
 
 model Person {
-  id            String   @id @default(cuid())
-  accountId     String?
-  account       Account? @relation(fields: [accountId], references: [id], onDelete: SetNull)
-  fullName      String
-  jobTitle      String?
+  id                 String   @id @default(cuid())
+  accountId          String?
+  account            Account? @relation(fields: [accountId], references: [id], onDelete: SetNull)
+  fullName           String
+  jobTitle           String?
   // c_level, vp, director, manager, ic
-  seniority     String?
-  email         String?
-  phone         String?
-  linkedinUrl   String?
+  seniority          String?
+  email              String?
+  phone              String?
+  linkedinUrl        String?
   // Buying-committee role (doc §6.1): champion, decision_maker, economic_buyer,
   // evaluator, blocker, procurement, legal, security, technical
-  committeeRole String?
+  committeeRole      String?
   // unverified, verified, quarantined (Gatekeeper verification status)
-  verificationStatus String @default("unverified")
-  sourceLeadId  String?
-  notes         String?
-  createdAt     DateTime @default(now())
-  updatedAt     DateTime @updatedAt
+  verificationStatus String   @default("unverified")
+  sourceLeadId       String?
+  notes              String?
+  createdAt          DateTime @default(now())
+  updatedAt          DateTime @updatedAt
 
   @@index([accountId])
   @@index([email])
 }
 
 model Opportunity {
-  id          String   @id @default(cuid())
-  accountId   String
-  account     Account  @relation(fields: [accountId], references: [id], onDelete: Cascade)
-  leadId      String?
-  name        String
+  id               String    @id @default(cuid())
+  accountId        String
+  account          Account   @relation(fields: [accountId], references: [id], onDelete: Cascade)
+  leadId           String?
+  name             String
   // The customer's problem being solved (mutually understood)
-  problem     String?
+  problem          String?
   // discovery, qualification, proposal, negotiation, won, lost
-  stage       String   @default("discovery")
-  amount      Float    @default(0)
-  probability Int      @default(30)
-  competitor  String?
-  nextStep    String?
-  nextStepDueAt DateTime?
+  stage            String    @default("discovery")
+  amount           Float     @default(0)
+  probability      Int       @default(30)
+  competitor       String?
+  nextStep         String?
+  nextStepDueAt    DateTime?
   // JSON: [{title, owner, dueDate, status}] — DealDesk mutual action plan
   mutualActionPlan String?
-  closedAt    DateTime?
-  lossReason  String?
-  createdAt   DateTime @default(now())
-  updatedAt   DateTime @updatedAt
+  closedAt         DateTime?
+  lossReason       String?
+  createdAt        DateTime  @default(now())
+  updatedAt        DateTime  @updatedAt
 
   @@index([accountId, stage])
 }
 
 model Contract {
-  id          String   @id @default(cuid())
-  accountId   String
-  account     Account  @relation(fields: [accountId], references: [id], onDelete: Cascade)
-  name        String
+  id           String    @id @default(cuid())
+  accountId    String
+  account      Account   @relation(fields: [accountId], references: [id], onDelete: Cascade)
+  name         String
   // draft, active, renewing, renewed, expired, cancelled
-  status      String   @default("active")
-  startDate   DateTime @default(now())
-  renewalDate DateTime?
-  endDate     DateTime?
-  value       Float    @default(0)
-  currency    String   @default("USD")
-  billingCycle String  @default("monthly") // monthly, quarterly, annual
-  autoRenew   Boolean  @default(true)
-  terms       String?  // JSON terms snapshot at signature
-  createdAt   DateTime @default(now())
-  updatedAt   DateTime @updatedAt
+  status       String    @default("active")
+  startDate    DateTime  @default(now())
+  renewalDate  DateTime?
+  endDate      DateTime?
+  value        Float     @default(0)
+  currency     String    @default("USD")
+  billingCycle String    @default("monthly") // monthly, quarterly, annual
+  autoRenew    Boolean   @default(true)
+  terms        String? // JSON terms snapshot at signature
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
 
   @@index([accountId, status])
   @@index([renewalDate])
 }
 
 model ConsentRecord {
-  id            String   @id @default(cuid())
+  id            String    @id @default(cuid())
   accountId     String?
-  account       Account? @relation(fields: [accountId], references: [id], onDelete: SetNull)
+  account       Account?  @relation(fields: [accountId], references: [id], onDelete: SetNull)
   subjectEmail  String?
   subjectPhone  String?
   // marketing, sales_outreach, product_communications, research
-  purpose       String   @default("marketing")
-  channel       String   @default("email") // email, linkedin, phone, sms
+  purpose       String    @default("marketing")
+  channel       String    @default("email") // email, linkedin, phone, sms
   // consent, legitimate_interest, contract
-  legalBasis    String   @default("legitimate_interest")
+  legalBasis    String    @default("legitimate_interest")
   // granted, withdrawn, objected, expired
-  status        String   @default("granted")
+  status        String    @default("granted")
   // manual, web_form, email_reply, import, api
-  source        String   @default("manual")
+  source        String    @default("manual")
   jurisdiction  String?
   policyVersion String?
   // How/where consent was captured (evidence trail)
   evidence      String?
   expiresAt     DateTime?
-  createdAt     DateTime @default(now())
-  updatedAt     DateTime @updatedAt
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
 
   @@index([subjectEmail, status])
   @@index([subjectPhone, status])
 }
 
 model SuppressionEntry {
-  id          String   @id @default(cuid())
+  id         String   @id @default(cuid())
   // Normalized identifier (lowercased email / E.164 phone / lowercased domain)
-  identifier  String
-  idType      String   @default("email") // email, phone, domain
+  identifier String
+  idType     String   @default("email") // email, phone, domain
   // opt_out, bounced, complained, legal, manual
-  reason      String   @default("opt_out")
-  scope       String   @default("all") // all, marketing, sales
-  source      String?
-  notes       String?
-  active      Boolean  @default(true)
-  createdAt   DateTime @default(now())
-  updatedAt   DateTime @updatedAt
+  reason     String   @default("opt_out")
+  scope      String   @default("all") // all, marketing, sales
+  source     String?
+  notes      String?
+  active     Boolean  @default(true)
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
 
   @@unique([identifier, idType])
   @@index([active])
 }
 
 model LifecycleEvent {
-  id          String   @id @default(cuid())
+  id         String   @id @default(cuid())
   // Event taxonomy (doc §6.2) — see LIFECYCLE_EVENT_TYPES in lifecycle/types.ts
-  eventType   String
-  accountId   String?
-  account     Account? @relation("AccountEvents", fields: [accountId], references: [id], onDelete: Cascade)
+  eventType  String
+  accountId  String?
+  account    Account? @relation("AccountEvents", fields: [accountId], references: [id], onDelete: Cascade)
   // account, person, opportunity, contract, lead, onboarding, support_case,
   // outcome, consent, playbook, approval, decision, product_event
-  entityType  String
-  entityId    String?
-  actorType   String   @default("system") // user, agent, system
-  actorId     String?  // agent slug or user identifier
-  summary     String
-  payload     String?  // JSON detail (before/after, evidence, citations)
-  createdAt   DateTime @default(now())
+  entityType String
+  entityId   String?
+  actorType  String   @default("system") // user, agent, system
+  actorId    String? // agent slug or user identifier
+  summary    String
+  payload    String? // JSON detail (before/after, evidence, citations)
+  createdAt  DateTime @default(now())
 
   @@index([accountId, createdAt])
   @@index([eventType, createdAt])
 }
 
 model CustomerHealthSnapshot {
-  id          String   @id @default(cuid())
-  accountId   String
-  account     Account  @relation(fields: [accountId], references: [id], onDelete: Cascade)
-  overall     Int      @default(0) // 0-100 weighted composite
+  id                    String   @id @default(cuid())
+  accountId             String
+  account               Account  @relation(fields: [accountId], references: [id], onDelete: Cascade)
+  overall               Int      @default(0) // 0-100 weighted composite
   // healthy, monitor, at_risk, critical, recovering, renewing, expanded, churned, opted_out
-  state       String   @default("healthy")
-  prevState   String?
+  state                 String   @default("healthy")
+  prevState             String?
   // Seven explainable components (doc §8) — every score ships with evidence
-  outcomeProgress    Int @default(0)   // weight 25%
-  adoptionDepth      Int @default(0)   // weight 20%
-  stakeholderCoverage Int @default(0)  // weight 15%
-  supportFriction    Int @default(100) // weight 15% (inverted: 100 = no friction)
-  relationshipSentiment Int @default(50) // weight 10%
-  commercialStability Int @default(50) // weight 10%
-  externalRisk       Int @default(100) // weight 5% (inverted: 100 = no known risk)
-  evidence    String?  // JSON per-component evidence strings
-  recommendedAction String?
-  recommendedPlaybook String?
-  computedAt  DateTime @default(now())
+  outcomeProgress       Int      @default(0) // weight 25%
+  adoptionDepth         Int      @default(0) // weight 20%
+  stakeholderCoverage   Int      @default(0) // weight 15%
+  supportFriction       Int      @default(100) // weight 15% (inverted: 100 = no friction)
+  relationshipSentiment Int      @default(50) // weight 10%
+  commercialStability   Int      @default(50) // weight 10%
+  externalRisk          Int      @default(100) // weight 5% (inverted: 100 = no known risk)
+  evidence              String? // JSON per-component evidence strings
+  recommendedAction     String?
+  recommendedPlaybook   String?
+  computedAt            DateTime @default(now())
 
   @@index([accountId, computedAt])
   @@index([state])
 }
 
 model OnboardingPlan {
-  id          String   @id @default(cuid())
-  accountId   String   @unique
-  account     Account  @relation(fields: [accountId], references: [id], onDelete: Cascade)
-  ownerId     String?  // accountable human owner
+  id                 String    @id @default(cuid())
+  accountId          String    @unique
+  account            Account   @relation(fields: [accountId], references: [id], onDelete: Cascade)
+  ownerId            String? // accountable human owner
   // active, completed, stalled, cancelled
-  status      String   @default("active")
-  kickoffAt   DateTime?
+  status             String    @default("active")
+  kickoffAt          DateTime?
   targetFirstValueAt DateTime?
-  actualFirstValueAt  DateTime?
-  createdAt   DateTime @default(now())
-  updatedAt   DateTime @updatedAt
+  actualFirstValueAt DateTime?
+  createdAt          DateTime  @default(now())
+  updatedAt          DateTime  @updatedAt
 
-  milestones  OnboardingMilestone[]
+  milestones OnboardingMilestone[]
 }
 
 model OnboardingMilestone {
-  id          String   @id @default(cuid())
-  planId      String
-  plan        OnboardingPlan @relation(fields: [planId], references: [id], onDelete: Cascade)
-  title       String
-  description String?
-  owner       String?
-  order       Int      @default(0)
+  id            String         @id @default(cuid())
+  planId        String
+  plan          OnboardingPlan @relation(fields: [planId], references: [id], onDelete: Cascade)
+  title         String
+  description   String?
+  owner         String?
+  order         Int            @default(0)
   // pending, in_progress, completed, blocked, skipped
-  status      String   @default("pending")
-  dueDate     DateTime?
-  completedAt DateTime?
+  status        String         @default("pending")
+  dueDate       DateTime?
+  completedAt   DateTime?
   blockedReason String?
-  createdAt   DateTime @default(now())
-  updatedAt   DateTime @updatedAt
+  createdAt     DateTime       @default(now())
+  updatedAt     DateTime       @updatedAt
 
   @@index([planId, status])
 }
 
 model Outcome {
-  id          String   @id @default(cuid())
-  accountId   String
-  account     Account  @relation(fields: [accountId], references: [id], onDelete: Cascade)
+  id         String    @id @default(cuid())
+  accountId  String
+  account    Account   @relation(fields: [accountId], references: [id], onDelete: Cascade)
   // e.g. "Reduce manual prospecting time by 50%"
-  goal        String
-  baseline    Float?
-  target      Float?
-  current     Float?
-  unit        String?  // hours, percent, leads, revenue, ...
-  method      String?  // how progress is measured
+  goal       String
+  baseline   Float?
+  target     Float?
+  current    Float?
+  unit       String? // hours, percent, leads, revenue, ...
+  method     String? // how progress is measured
   // not_started, on_track, achieved, at_risk, missed
-  status      String   @default("not_started")
-  evidence    String?
-  targetDate  DateTime?
-  createdAt   DateTime @default(now())
-  updatedAt   DateTime @updatedAt
+  status     String    @default("not_started")
+  evidence   String?
+  targetDate DateTime?
+  createdAt  DateTime  @default(now())
+  updatedAt  DateTime  @updatedAt
 
   @@index([accountId, status])
 }
 
 model ProductEvent {
-  id          String   @id @default(cuid())
-  accountId   String
-  account     Account  @relation(fields: [accountId], references: [id], onDelete: Cascade)
+  id           String   @id @default(cuid())
+  accountId    String
+  account      Account  @relation(fields: [accountId], references: [id], onDelete: Cascade)
   // login, feature_use, workflow_completed, outcome_event, integration_success, integration_failure
-  eventType   String
-  feature     String?
-  userIdentity String?  // which end-user performed it
-  metadata    String?
-  occurredAt  DateTime @default(now())
-  createdAt   DateTime @default(now())
+  eventType    String
+  feature      String?
+  userIdentity String? // which end-user performed it
+  metadata     String?
+  occurredAt   DateTime @default(now())
+  createdAt    DateTime @default(now())
 
   @@index([accountId, occurredAt])
   @@index([eventType, occurredAt])
 }
 
 model SupportCase {
-  id          String   @id @default(cuid())
-  accountId   String
-  account     Account  @relation(fields: [accountId], references: [id], onDelete: Cascade)
-  subject     String
-  description String?
+  id              String    @id @default(cuid())
+  accountId       String
+  account         Account   @relation(fields: [accountId], references: [id], onDelete: Cascade)
+  subject         String
+  description     String?
   // bug, how_to, data, billing, feature_request, security
-  category    String?
+  category        String?
   // low, normal, high, urgent (drives SLA: 48h/24h/8h/2h first response)
-  severity    String   @default("normal")
+  severity        String    @default("normal")
   // open, in_progress, waiting_customer, resolved, escalated, closed
-  status      String   @default("open")
-  slaDueAt    DateTime?
+  status          String    @default("open")
+  slaDueAt        DateTime?
   firstResponseAt DateTime?
-  resolvedAt  DateTime?
-  rootCause   String?
-  csat        Int?     // 1-5 satisfaction collected on resolution
-  resolution  String?
-  createdAt   DateTime @default(now())
-  updatedAt   DateTime @updatedAt
+  resolvedAt      DateTime?
+  rootCause       String?
+  csat            Int? // 1-5 satisfaction collected on resolution
+  resolution      String?
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
 
   @@index([accountId, status])
   @@index([status, slaDueAt])
 }
 
 model ApprovalRequest {
-  id          String   @id @default(cuid())
+  id             String    @id @default(cuid())
   // Autonomy-matrix action types (doc Gap 5): send_message, stage_transition,
   // pricing_exception, proposal, contract_signature, renewal_terms,
   // expansion_offer, advocacy_publish, data_deletion, credit_issuance, win_back_offer
-  actionType  String
-  requestedBy String?  // agent slug or user
-  entityType  String?
-  entityId    String?
-  payload     String?  // JSON: exactly what is being requested
-  riskLevel   String   @default("medium") // low, medium, high
-  policyRule  String?  // which autonomy-matrix rule required human approval
+  actionType     String
+  requestedBy    String? // agent slug or user
+  entityType     String?
+  entityId       String?
+  payload        String? // JSON: exactly what is being requested
+  riskLevel      String    @default("medium") // low, medium, high
+  policyRule     String? // which autonomy-matrix rule required human approval
   // pending, approved, rejected, expired, executed
-  status      String   @default("pending")
-  decidedBy   String?
-  decidedAt   DateTime?
+  status         String    @default("pending")
+  decidedBy      String?
+  decidedAt      DateTime?
   decisionReason String?
-  createdAt   DateTime @default(now())
-  updatedAt   DateTime @updatedAt
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
 
   @@index([status, createdAt])
 }
 
 model DecisionLedgerEntry {
-  id          String   @id @default(cuid())
-  metric      String   // which metric triggered the decision
-  threshold   String?  // threshold that was crossed
-  observedValue String?
-  decision    String   // what was decided
-  owner       String?  // accountable human
-  agentAction String?  // what the agent executed
-  humanOverride String?
+  id              String   @id @default(cuid())
+  metric          String // which metric triggered the decision
+  threshold       String? // threshold that was crossed
+  observedValue   String?
+  decision        String // what was decided
+  owner           String? // accountable human
+  agentAction     String? // what the agent executed
+  humanOverride   String?
   expectedOutcome String?
-  postResult  String?  // filled after the decision plays out
-  accountId   String?
-  account     Account?  @relation(fields: [accountId], references: [id], onDelete: SetNull)
+  postResult      String? // filled after the decision plays out
+  accountId       String?
+  account         Account? @relation(fields: [accountId], references: [id], onDelete: SetNull)
   // open, succeeded, failed, superseded
-  status      String   @default("open")
-  createdAt   DateTime @default(now())
-  updatedAt   DateTime @updatedAt
+  status          String   @default("open")
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
 
   @@index([metric, createdAt])
 }
 
 model Outreach {
-  id          String   @id @default(cuid())
-  leadId      String
-  lead        Lead     @relation(fields: [leadId], references: [id], onDelete: Cascade)
-  
-  channel     String   // email, linkedin, phone
-  type        String   // cold_email, warm_intro, connection_request, follow_up_1, follow_up_2, break_up
-  subject     String?
-  body        String
-  status      String   @default("draft") // draft, sent, delivered, opened, replied, bounced, failed
-  sentAt      DateTime?
-  openedAt    DateTime?
-  repliedAt   DateTime?
+  id     String @id @default(cuid())
+  leadId String
+  lead   Lead   @relation(fields: [leadId], references: [id], onDelete: Cascade)
+
+  channel        String // email, linkedin, phone
+  type           String // cold_email, warm_intro, connection_request, follow_up_1, follow_up_2, break_up
+  subject        String?
+  body           String
+  status         String    @default("draft") // draft, sent, delivered, opened, replied, bounced, failed
+  sentAt         DateTime?
+  openedAt       DateTime?
+  repliedAt      DateTime?
   // Reply intelligence (Liaison): excerpt of the inbound reply + deterministic
   // lexicon classification feeding the sentiment health component.
-  replySummary  String?  // first ~500 chars of the reply
+  replySummary   String? // first ~500 chars of the reply
   replySentiment String? // positive | neutral | negative
 
-  createdAt   DateTime @default(now())
-  updatedAt   DateTime @updatedAt
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
 }
 
 model AgentTask {
-  id          String   @id @default(cuid())
-  campaignId  String?
-  campaign    Campaign? @relation(fields: [campaignId], references: [id])
-  
-  agentName   String   // orchestrator, prospect-discovery, data-enrichment, web-research, lead-qualification, outreach-composer, pipeline-manager, report-generator
-  taskType    String   // search, enrich, qualify, outreach, report, coordinate
-  status      String   @default("pending") // pending, running, completed, failed, cancelled
-  priority    Int      @default(5) // 1-10, 10 highest
-  input       String?  // JSON string of task input
-  output      String?  // JSON string of task output
-  error       String?
-  progress    Int      @default(0) // 0-100
-  
+  id         String    @id @default(cuid())
+  campaignId String?
+  campaign   Campaign? @relation(fields: [campaignId], references: [id])
+
+  agentName String // orchestrator, prospect-discovery, data-enrichment, web-research, lead-qualification, outreach-composer, pipeline-manager, report-generator
+  taskType  String // search, enrich, qualify, outreach, report, coordinate
+  status    String  @default("pending") // pending, running, completed, failed, cancelled
+  priority  Int     @default(5) // 1-10, 10 highest
+  input     String? // JSON string of task input
+  output    String? // JSON string of task output
+  error     String?
+  progress  Int     @default(0) // 0-100
+
   startedAt   DateTime?
   completedAt DateTime?
-  createdAt   DateTime @default(now())
-  updatedAt   DateTime @updatedAt
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
 }
 
 model AgentReachChannel {
-  id          String   @id @default(cuid())
-  name        String   @unique // web, exa_search, linkedin, twitter, youtube, github, reddit, etc.
+  id          String    @id @default(cuid())
+  name        String    @unique // web, exa_search, linkedin, twitter, youtube, github, reddit, etc.
   displayName String
   description String?
-  status      String   @default("unknown") // ok, warn, off, error, unknown
-  tier        Int      @default(0) // 0=zero-config, 1=needs-key, 2=needs-setup
-  backend     String?  // e.g. "Jina Reader", "Exa via mcporter"
+  status      String    @default("unknown") // ok, warn, off, error, unknown
+  tier        Int       @default(0) // 0=zero-config, 1=needs-key, 2=needs-setup
+  backend     String? // e.g. "Jina Reader", "Exa via mcporter"
   message     String?
   lastChecked DateTime?
-  createdAt   DateTime @default(now())
-  updatedAt   DateTime @updatedAt
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
 }
 
 model AISetter {
-  id          String   @id @default(cuid())
+  id          String  @id @default(cuid())
   name        String
   description String?
-  status      String   @default("active") // active, paused, training
-  avatar      String?  // emoji or icon name
-  
+  status      String  @default("active") // active, paused, training
+  avatar      String? // emoji or icon name
+
   // Qualification Criteria
   qualificationRules String? // JSON: { mustHave: [], niceToHave: [], disqualify: [] }
-  
+
   // Performance
-  conversationsHandled Int    @default(0)
-  leadsQualified      Int    @default(0)
-  leadsBooked         Int    @default(0)
-  conversionRate      Float  @default(0) // percentage
-  avgResponseTime     Int    @default(0) // seconds
-  
+  conversationsHandled Int   @default(0)
+  leadsQualified       Int   @default(0)
+  leadsBooked          Int   @default(0)
+  conversionRate       Float @default(0) // percentage
+  avgResponseTime      Int   @default(0) // seconds
+
   // Configuration
-  language     String   @default("en") // supports 17+ languages
-  channels     String?  // JSON array: ["sms","whatsapp","instagram","messenger","email"]
-  calendarLink String?  // booking calendar URL
+  language        String  @default("en") // supports 17+ languages
+  channels        String? // JSON array: ["sms","whatsapp","instagram","messenger","email"]
+  calendarLink    String? // booking calendar URL
   followUpEnabled Boolean @default(true)
-  followUpDelay    Int    @default(3600) // seconds before first follow-up
-  maxFollowUps     Int    @default(5)
-  
+  followUpDelay   Int     @default(3600) // seconds before first follow-up
+  maxFollowUps    Int     @default(5)
+
   // GHL Integration
-  ghlIntegrationId String?  // GoHighLevel integration ID
-  
+  ghlIntegrationId String? // GoHighLevel integration ID
+
   // A/B Testing
   activeVariant   String? // "A" or "B"
   variantAMessage String? // JSON: greeting, qualification_prompt, booking_prompt
   variantBMessage String? // JSON: greeting, qualification_prompt, booking_prompt
-  
+
   subAccountId String?
   subAccount   SubAccount? @relation(fields: [subAccountId], references: [id])
-  
-  createdAt   DateTime @default(now())
-  updatedAt   DateTime @updatedAt
+
+  createdAt     DateTime             @default(now())
+  updatedAt     DateTime             @updatedAt
   conversations SetterConversation[]
 }
 
 model SetterConversation {
-  id          String   @id @default(cuid())
-  setterId    String
-  setter      AISetter @relation(fields: [setterId], references: [id], onDelete: Cascade)
-  
+  id       String   @id @default(cuid())
+  setterId String
+  setter   AISetter @relation(fields: [setterId], references: [id], onDelete: Cascade)
+
   leadName    String
-  leadChannel String   // sms, whatsapp, instagram, messenger, email
+  leadChannel String // sms, whatsapp, instagram, messenger, email
   leadPhone   String?
   leadEmail   String?
-  
-  status      String   @default("active") // active, qualified, disqualified, booked, lost
-  language    String   @default("en")
-  
+
+  status   String @default("active") // active, qualified, disqualified, booked, lost
+  language String @default("en")
+
   // Conversation flow
-  messages    String?  // JSON array of {role, content, timestamp}
-  painPoints  String?  // JSON array of identified pain points
-  objections  String?  // JSON array of objections raised
-  
+  messages   String? // JSON array of {role, content, timestamp}
+  painPoints String? // JSON array of identified pain points
+  objections String? // JSON array of objections raised
+
   // Qualification
-  qualificationScore Int  @default(0) // 0-100
+  qualificationScore   Int     @default(0) // 0-100
   qualificationAnswers String? // JSON: {question: answer}
-  
+
   // Booking
-  bookedAppointment Boolean @default(false)
+  bookedAppointment Boolean   @default(false)
   bookedAt          DateTime?
   appointmentDate   DateTime?
   appointmentNotes  String?
-  
+
   // Follow-up
-  followUpCount    Int      @default(0)
-  lastFollowUpAt   DateTime?
-  nextFollowUpAt   DateTime?
-  
+  followUpCount  Int       @default(0)
+  lastFollowUpAt DateTime?
+  nextFollowUpAt DateTime?
+
   // A/B
   variant String? // "A" or "B"
-  
-  createdAt   DateTime @default(now())
-  updatedAt   DateTime @updatedAt
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
 }
 
 model SubAccount {
-  id          String   @id @default(cuid())
+  id          String  @id @default(cuid())
   name        String
   description String?
-  status      String   @default("active") // active, suspended
-  
+  status      String  @default("active") // active, suspended
+
   // Client info
   clientName  String?
   clientEmail String?
   industry    String?
-  
+
   // Limits
-  maxSetters  Int      @default(5)
-  maxLeads    Int      @default(1000)
-  currentLeads Int     @default(0)
-  
+  maxSetters   Int @default(5)
+  maxLeads     Int @default(1000)
+  currentLeads Int @default(0)
+
   // Usage stats
   totalConversations Int @default(0)
   totalBookings      Int @default(0)
   totalQualified     Int @default(0)
-  
-  createdAt   DateTime @default(now())
-  updatedAt   DateTime @updatedAt
-  
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
   setters     AISetter[]
   customTasks CustomAITask[]
 }
 
 model CustomAITask {
-  id          String   @id @default(cuid())
+  id          String  @id @default(cuid())
   name        String
   description String?
-  type        String   // update_crm, add_tag, trigger_workflow, segment_email, custom
-  status      String   @default("active") // active, paused
-  
+  type        String // update_crm, add_tag, trigger_workflow, segment_email, custom
+  status      String  @default("active") // active, paused
+
   // Configuration
-  trigger     String?  // JSON: {event, conditions}
-  actions     String?  // JSON array: [{type, config}]
-  
+  trigger String? // JSON: {event, conditions}
+  actions String? // JSON array: [{type, config}]
+
   // Stats
-  executionsCount Int  @default(0)
+  executionsCount Int       @default(0)
   lastExecutedAt  DateTime?
-  
+
   subAccountId String?
   subAccount   SubAccount? @relation(fields: [subAccountId], references: [id])
-  
-  createdAt   DateTime @default(now())
-  updatedAt   DateTime @updatedAt
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
 }
 
 model ABTest {
-  id          String   @id @default(cuid())
+  id          String  @id @default(cuid())
   name        String
   description String?
-  status      String   @default("running") // running, completed, paused
-  
-  variantAName String  @default("Variant A")
-  variantBName String  @default("Variant B")
-  
+  status      String  @default("running") // running, completed, paused
+
+  variantAName String @default("Variant A")
+  variantBName String @default("Variant B")
+
   // Metrics
-  variantAImpressions Int @default(0)
-  variantBImpressions Int @default(0)
-  variantAConversions Int @default(0)
-  variantBConversions Int @default(0)
+  variantAImpressions    Int   @default(0)
+  variantBImpressions    Int   @default(0)
+  variantAConversions    Int   @default(0)
+  variantBConversions    Int   @default(0)
   variantAConversionRate Float @default(0)
   variantBConversionRate Float @default(0)
-  
+
   winner String? // "A" or "B" or null
-  
-  startDate DateTime @default(now())
+
+  startDate DateTime  @default(now())
   endDate   DateTime?
-  
+
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 }
 
 model ICPProfile {
-  id          String   @id @default(cuid())
+  id          String  @id @default(cuid())
   name        String
   description String?
 
   // Firmographic
-  industries     String?  // JSON array
-  companySizes   String?  // JSON array
-  locations      String?  // JSON array
-  revenueRange   String?
+  industries   String? // JSON array
+  companySizes String? // JSON array
+  locations    String? // JSON array
+  revenueRange String?
 
   // Technographic
-  requiredTech            String?  // JSON array
-  preferredTech           String?  // JSON array
-  techSophisticationLevel String   @default("medium")
-  digitalMaturityScore    Int      @default(50)
+  requiredTech            String? // JSON array
+  preferredTech           String? // JSON array
+  techSophisticationLevel String  @default("medium")
+  digitalMaturityScore    Int     @default(50)
 
   // Psychographic
-  values       String?  // JSON array
-  challenges   String?  // JSON array
-  goals        String?  // JSON array
-  cultureTypes String?  // JSON array
+  values       String? // JSON array
+  challenges   String? // JSON array
+  goals        String? // JSON array
+  cultureTypes String? // JSON array
 
   // Behavioral
-  buyingSignals      String?  // JSON array
-  engagementPatterns String?  // JSON array
+  buyingSignals      String? // JSON array
+  engagementPatterns String? // JSON array
 
   // Situational
-  triggerEvents     String?  // JSON array
-  expansionSignals  String?  // JSON array
-  complianceNeeds   String?  // JSON array
+  triggerEvents    String? // JSON array
+  expansionSignals String? // JSON array
+  complianceNeeds  String? // JSON array
 
   // Economic
-  budgetRange          String?
-  decisionTimeline     String?
-  priceSensitivity     String   @default("medium")
-  lifetimeValuePotential String @default("medium")
+  budgetRange            String?
+  decisionTimeline       String?
+  priceSensitivity       String  @default("medium")
+  lifetimeValuePotential String  @default("medium")
 
   // Full criteria JSON for flexibility
-  criteria     String?  // Full JSON of ICP criteria
+  criteria String? // Full JSON of ICP criteria
 
   // Stats
-  leadsScored  Int      @default(0)
-  avgFitScore  Float    @default(0)
+  leadsScored Int   @default(0)
+  avgFitScore Float @default(0)
 
-  createdAt   DateTime @default(now())
-  updatedAt   DateTime @updatedAt
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
 }
 
 model FollowUpSequence {
-  id          String   @id @default(cuid())
+  id          String  @id @default(cuid())
   name        String
   description String?
-  status      String   @default("active")
-  
-  steps       String   // JSON array: [{delay, channel, message_template}]
-  totalSteps  Int      @default(0)
-  
+  status      String  @default("active")
+
+  steps      String // JSON array: [{delay, channel, message_template}]
+  totalSteps Int    @default(0)
+
   // Stats
-  enrolledCount  Int @default(0)
-  completedCount Int @default(0)
+  enrolledCount  Int   @default(0)
+  completedCount Int   @default(0)
   responseRate   Float @default(0)
-  
+
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 }
@@ -794,261 +794,261 @@ model FollowUpSequence {
 // ─── Agent Infrastructure Models ────────────────────────────────
 
 model AgentSession {
-  id          String   @id @default(cuid())
-  agentName   String   // maps to AgentName type
-  sessionId   String   @unique // unique session identifier
-  
+  id        String @id @default(cuid())
+  agentName String // maps to AgentName type
+  sessionId String @unique // unique session identifier
+
   // Session state
-  status      String   @default("active") // active, paused, completed, archived
-  context     String?  // JSON: full conversation context, state, metadata
-  
+  status  String  @default("active") // active, paused, completed, archived
+  context String? // JSON: full conversation context, state, metadata
+
   // Model used in this session
-  modelId     String   @default("glm-4.7-flash") // which GLM model powers this session
-  
+  modelId String @default("glm-4.7-flash") // which GLM model powers this session
+
   // Session metrics
-  messageCount     Int    @default(0)
-  tokensUsed       Int    @default(0)
-  tasksCompleted   Int    @default(0)
-  tasksFailed      Int    @default(0)
-  
+  messageCount   Int @default(0)
+  tokensUsed     Int @default(0)
+  tasksCompleted Int @default(0)
+  tasksFailed    Int @default(0)
+
   // Embedding for semantic search (stored as JSON float array for SQLite compat)
-  embedding   String?  // JSON array of floats for vector similarity
-  
+  embedding String? // JSON array of floats for vector similarity
+
   // Relations
-  campaignId  String?
-  
+  campaignId String?
+
   // Timestamps
-  startedAt   DateTime @default(now())
-  lastActiveAt DateTime @default(now())
-  endedAt     DateTime?
-  createdAt   DateTime @default(now())
-  updatedAt   DateTime @updatedAt
-  
-  logs        AgentLog[]
-  cronJobs    AgentCronJob[]
+  startedAt    DateTime  @default(now())
+  lastActiveAt DateTime  @default(now())
+  endedAt      DateTime?
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+
+  logs     AgentLog[]
+  cronJobs AgentCronJob[]
 }
 
 model AgentLog {
-  id          String   @id @default(cuid())
-  agentName   String
-  sessionId   String?
-  session     AgentSession? @relation(fields: [sessionId], references: [id])
-  
+  id        String        @id @default(cuid())
+  agentName String
+  sessionId String?
+  session   AgentSession? @relation(fields: [sessionId], references: [id])
+
   // Log details
-  level       String   @default("info") // debug, info, warn, error, critical
-  category    String   // execution, model, channel, memory, skill, plugin, system
-  message     String
-  metadata    String?  // JSON: structured log data (tokens, latency, etc.)
-  
+  level    String  @default("info") // debug, info, warn, error, critical
+  category String // execution, model, channel, memory, skill, plugin, system
+  message  String
+  metadata String? // JSON: structured log data (tokens, latency, etc.)
+
   // Execution context
-  taskId      String?
-  skillId     String?
-  pluginId    String?
-  
+  taskId   String?
+  skillId  String?
+  pluginId String?
+
   // Performance
-  durationMs  Int?     // how long the operation took
-  tokensIn    Int?
-  tokensOut   Int?
-  
-  createdAt   DateTime @default(now())
+  durationMs Int? // how long the operation took
+  tokensIn   Int?
+  tokensOut  Int?
+
+  createdAt DateTime @default(now())
 }
 
 model AgentCronJob {
-  id          String   @id @default(cuid())
-  agentName   String
-  sessionId   String?
-  session     AgentSession? @relation(fields: [sessionId], references: [id])
-  
+  id        String        @id @default(cuid())
+  agentName String
+  sessionId String?
+  session   AgentSession? @relation(fields: [sessionId], references: [id])
+
   // Schedule
-  name        String
-  description String?
-  schedule    String   // cron expression or interval string e.g. "0 */6 * * *" or "every_30_min"
-  scheduleType String  @default("cron") // cron, fixed_rate, one_time
-  timezone    String   @default("UTC")
-  nextRunAt   DateTime?
-  lastRunAt   DateTime?
-  
+  name         String
+  description  String?
+  schedule     String // cron expression or interval string e.g. "0 */6 * * *" or "every_30_min"
+  scheduleType String    @default("cron") // cron, fixed_rate, one_time
+  timezone     String    @default("UTC")
+  nextRunAt    DateTime?
+  lastRunAt    DateTime?
+
   // Task to execute
-  taskType    String   // search, enrich, qualify, outreach, report, coordinate
-  taskInput   String?  // JSON: input for the agent task
-  
+  taskType  String // search, enrich, qualify, outreach, report, coordinate
+  taskInput String? // JSON: input for the agent task
+
   // Status
-  status      String   @default("active") // active, paused, completed, failed
-  runCount    Int      @default(0)
-  failCount   Int      @default(0)
-  maxRuns     Int?     // null = unlimited
-  
-  createdAt   DateTime @default(now())
-  updatedAt   DateTime @updatedAt
+  status    String @default("active") // active, paused, completed, failed
+  runCount  Int    @default(0)
+  failCount Int    @default(0)
+  maxRuns   Int? // null = unlimited
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
 }
 
 model AgentSkill {
-  id          String   @id @default(cuid())
-  agentName   String
-  
+  id        String @id @default(cuid())
+  agentName String
+
   // Skill definition
   name        String
   displayName String
   description String
-  version     String   @default("1.0.0")
-  
+  version     String @default("1.0.0")
+
   // Skill config
-  category    String   // search, enrich, qualify, outreach, report, manage, coordinate
-  inputSchema String?  // JSON Schema for skill inputs
+  category     String // search, enrich, qualify, outreach, report, manage, coordinate
+  inputSchema  String? // JSON Schema for skill inputs
   outputSchema String? // JSON Schema for skill outputs
-  
+
   // Implementation
-  handler     String   // function name in agent-executor.ts or agents/*.ts
-  prompt      String?  // system prompt template for LLM-powered skills
-  
+  handler String // function name in agent-executor.ts or agents/*.ts
+  prompt  String? // system prompt template for LLM-powered skills
+
   // Channels this skill uses
-  channels    String?  // JSON array of channel names
-  
+  channels String? // JSON array of channel names
+
   // Status
-  status      String   @default("active") // active, deprecated, experimental
-  priority    Int      @default(5) // execution priority
-  
+  status   String @default("active") // active, deprecated, experimental
+  priority Int    @default(5) // execution priority
+
   // Metrics
-  executionsCount Int  @default(0)
-  avgDurationMs   Int  @default(0)
-  successRate     Float @default(0)
+  executionsCount Int       @default(0)
+  avgDurationMs   Int       @default(0)
+  successRate     Float     @default(0)
   lastExecutedAt  DateTime?
-  
-  createdAt   DateTime @default(now())
-  updatedAt   DateTime @updatedAt
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
 }
 
 model AgentPlugin {
-  id          String   @id @default(cuid())
-  agentName   String
-  
+  id        String @id @default(cuid())
+  agentName String
+
   // Plugin definition
   name        String
   displayName String
   description String
-  version     String   @default("1.0.0")
-  
+  version     String @default("1.0.0")
+
   // Plugin type
-  type        String   // integration, enrichment, notification, automation, analytics
-  provider    String?  // e.g. "hubspot", "slack", "ghl", "zapier"
-  
+  type     String // integration, enrichment, notification, automation, analytics
+  provider String? // e.g. "hubspot", "slack", "ghl", "zapier"
+
   // Configuration
-  config      String?  // JSON: plugin configuration
-  secrets     String?  // JSON: encrypted API keys / tokens (store references, not raw keys)
-  
+  config  String? // JSON: plugin configuration
+  secrets String? // JSON: encrypted API keys / tokens (store references, not raw keys)
+
   // Hooks — which events trigger this plugin
-  hooks       String?  // JSON array: ["task.completed", "lead.qualified", "pipeline.stage_changed"]
-  
+  hooks String? // JSON array: ["task.completed", "lead.qualified", "pipeline.stage_changed"]
+
   // Status
-  status      String   @default("active") // active, disabled, error
-  enabled     Boolean  @default(true)
-  
+  status  String  @default("active") // active, disabled, error
+  enabled Boolean @default(true)
+
   // Metrics
-  invocationsCount Int @default(0)
+  invocationsCount Int       @default(0)
   lastInvokedAt    DateTime?
   lastError        String?
-  
-  createdAt   DateTime @default(now())
-  updatedAt   DateTime @updatedAt
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
 }
 
 model AgentProfile {
-  id          String   @id @default(cuid())
-  agentName   String   @unique
-  
+  id        String @id @default(cuid())
+  agentName String @unique
+
   // Identity
   displayName String
   description String
-  icon        String   @default("Bot") // lucide icon name
-  color       String   @default("#10B981") // hex color
-  
+  icon        String @default("Bot") // lucide icon name
+  color       String @default("#10B981") // hex color
+
   // Personality
-  persona     String?  // System persona description for LLM
-  tone        String   @default("professional") // professional, friendly, technical, executive
-  expertise   String?  // JSON array of expertise areas
-  
+  persona   String? // System persona description for LLM
+  tone      String  @default("professional") // professional, friendly, technical, executive
+  expertise String? // JSON array of expertise areas
+
   // Capabilities
   capabilities String? // JSON array: ["search", "enrich", "qualify", ...]
-  channels    String?  // JSON array of available Agent-Reach channels
-  
+  channels     String? // JSON array of available Agent-Reach channels
+
   // Model preferences
-  preferredModel  String @default("glm-4.7-flash") // glm-4.7-flash or glm-4.6v-flash
-  fallbackModel   String @default("glm-4.6v-flash")
-  temperature     Float  @default(0.3)
-  maxTokens       Int    @default(4096)
-  
+  preferredModel String @default("glm-4.7-flash") // glm-4.7-flash or glm-4.6v-flash
+  fallbackModel  String @default("glm-4.6v-flash")
+  temperature    Float  @default(0.3)
+  maxTokens      Int    @default(4096)
+
   // Rate limits
   maxConcurrentTasks Int @default(3)
   rateLimitPerMin    Int @default(10)
-  
+
   // Status
-  status      String   @default("active") // active, maintenance, disabled
-  
-  createdAt   DateTime @default(now())
-  updatedAt   DateTime @updatedAt
+  status String @default("active") // active, maintenance, disabled
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
 }
 
 model AgentConfig {
-  id          String   @id @default(cuid())
-  agentName   String
-  
+  id        String @id @default(cuid())
+  agentName String
+
   // Config key-value
-  key         String
-  value       String   // JSON-encoded value
-  type        String   @default("string") // string, number, boolean, json, secret
-  
+  key   String
+  value String // JSON-encoded value
+  type  String @default("string") // string, number, boolean, json, secret
+
   // Metadata
   description String?
-  category    String   @default("general") // general, model, channel, rate_limit, memory, skill
-  isSecret    Boolean  @default(false)
-  isRequired  Boolean  @default(false)
-  
-  createdAt   DateTime @default(now())
-  updatedAt   DateTime @updatedAt
-  
+  category    String  @default("general") // general, model, channel, rate_limit, memory, skill
+  isSecret    Boolean @default(false)
+  isRequired  Boolean @default(false)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
   @@unique([agentName, key])
 }
 
 model AgentKey {
-  id          String   @id @default(cuid())
-  agentName   String
-  
+  id        String @id @default(cuid())
+  agentName String
+
   // Key definition
-  keyName     String   // e.g. "glm_api_key", "linkedin_api_key", "exa_api_key"
-  provider    String   // e.g. "z-ai", "linkedin", "exa", "jina"
-  keyType     String   @default("api_key") // api_key, oauth, token, certificate
-  
+  keyName  String // e.g. "glm_api_key", "linkedin_api_key", "exa_api_key"
+  provider String // e.g. "z-ai", "linkedin", "exa", "jina"
+  keyType  String @default("api_key") // api_key, oauth, token, certificate
+
   // Key value (encrypted or reference)
-  keyValue    String?  // The actual key or a reference to a secrets manager
-  environment String   @default("production") // development, staging, production
-  
+  keyValue    String? // The actual key or a reference to a secrets manager
+  environment String  @default("production") // development, staging, production
+
   // Status
-  status      String   @default("active") // active, rotated, revoked, expired
-  expiresAt   DateTime?
-  lastUsedAt  DateTime?
+  status        String    @default("active") // active, rotated, revoked, expired
+  expiresAt     DateTime?
+  lastUsedAt    DateTime?
   lastRotatedAt DateTime?
-  
-  createdAt   DateTime @default(now())
-  updatedAt   DateTime @updatedAt
-  
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
   @@unique([agentName, keyName, environment])
 }
 
 // ─── User Identity Profile ────────────────────────────────
 
 model UserProfile {
-  id          String   @id @default("default")
-  
+  id String @id @default("default")
+
   // Personal Identity
-  fullName    String   @default("")
-  jobTitle    String   @default("")
-  email       String   @default("")
-  phone       String   @default("")
-  bio         String   @default("")
-  location    String   @default("")
-  avatarUrl   String   @default("")
-  socialLinks String   @default("{}") // JSON: { linkedin, twitter, github, website }
-  
+  fullName    String @default("")
+  jobTitle    String @default("")
+  email       String @default("")
+  phone       String @default("")
+  bio         String @default("")
+  location    String @default("")
+  avatarUrl   String @default("")
+  socialLinks String @default("{}") // JSON: { linkedin, twitter, github, website }
+
   // Company
   companyName        String @default("")
   companyRole        String @default("")
@@ -1057,36 +1057,36 @@ model UserProfile {
   companyWebsite     String @default("")
   companyDescription String @default("")
   companyLogoUrl     String @default("")
-  
+
   // Portfolio
   portfolioUrl   String @default("")
   portfolioItems String @default("[]") // JSON array of PortfolioItem objects
-  
+
   // Metadata
   onboardingComplete Boolean @default(false)
-  
+
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 }
 
 model AgentDocumentation {
-  id          String   @id @default(cuid())
-  agentName   String
-  
+  id        String @id @default(cuid())
+  agentName String
+
   // Doc metadata
-  title       String
-  category    String   @default("general") // getting_started, api, skill, plugin, config, troubleshooting
-  version     String   @default("1.0.0")
-  
+  title    String
+  category String @default("general") // getting_started, api, skill, plugin, config, troubleshooting
+  version  String @default("1.0.0")
+
   // Content
-  content     String   // Markdown content
-  examples    String?  // JSON array of code examples
-  
+  content  String // Markdown content
+  examples String? // JSON array of code examples
+
   // Status
-  status      String   @default("published") // draft, published, archived
-  
-  createdAt   DateTime @default(now())
-  updatedAt   DateTime @updatedAt
+  status String @default("published") // draft, published, archived
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
 }
 
 // ============================================================
@@ -1094,64 +1094,64 @@ model AgentDocumentation {
 // ============================================================
 
 model DiscoverySession {
-  id          String   @id @default(cuid())
-  userId      String?  // Null for anonymous users, set for logged-in users
-  
-  title       String   @default("New Discovery Session")
-  
+  id     String  @id @default(cuid())
+  userId String? // Null for anonymous users, set for logged-in users
+
+  title String @default("New Discovery Session")
+
   // Conversation state (JSON serialized)
-  context     String   @default("{}") // ConversationContext JSON
-  
+  context String @default("{}") // ConversationContext JSON
+
   // Metadata
   messageCount Int     @default(0)
-  lastIntent  String?  // Last classified intent
-  lastPersona String?  // Last active agent persona
-  
+  lastIntent   String? // Last classified intent
+  lastPersona  String? // Last active agent persona
+
   // Status
-  isActive    Boolean  @default(true)
-  
-  createdAt   DateTime @default(now())
-  updatedAt   DateTime @updatedAt
-  
+  isActive Boolean @default(true)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
   // Relations
-  messages    DiscoveryMessage[]
+  messages DiscoveryMessage[]
 }
 
 model DiscoveryMessage {
-  id          String   @id @default(cuid())
-  sessionId   String
-  userId      String?
-  
+  id        String  @id @default(cuid())
+  sessionId String
+  userId    String?
+
   // Message content
-  role        String   // user, assistant, system
-  content     String   @default("")
-  
+  role    String // user, assistant, system
+  content String @default("")
+
   // Agent metadata
-  persona     String?  // Agent persona (scout, hound, analyst, etc.)
-  intent      String?  // Classified intent
-  thinking    String?  // JSON: AgentThinking
-  actions     String?  // JSON: AgentAction[]
-  
+  persona  String? // Agent persona (scout, hound, analyst, etc.)
+  intent   String? // Classified intent
+  thinking String? // JSON: AgentThinking
+  actions  String? // JSON: AgentAction[]
+
   // Structured data (JSON)
   prospectData String? // JSON: ProspectResult
-  icpData     String?  // JSON: ICPResult
+  icpData      String? // JSON: ICPResult
   outreachData String? // JSON: OutreachResult
-  marketData  String?  // JSON: MarketResult
-  scoreData   String?  // JSON: ScoreResult
-  insights    String?  // JSON: InsightItem[]
-  
+  marketData   String? // JSON: MarketResult
+  scoreData    String? // JSON: ScoreResult
+  insights     String? // JSON: InsightItem[]
+
   // Pipeline state
   pipelineState String? // JSON: PipelineState from orchestrator
-  thinkTimeMs  Int?     // Thinking time in milliseconds
-  
+  thinkTimeMs   Int? // Thinking time in milliseconds
+
   // Status
-  converted   Boolean  @default(false)
-  leadId      String?
-  
-  createdAt   DateTime @default(now())
-  
+  converted Boolean @default(false)
+  leadId    String?
+
+  createdAt DateTime @default(now())
+
   // Relations
-  session     DiscoverySession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+  session DiscoverySession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
 }
 
 // ============================================================
@@ -1159,32 +1159,32 @@ model DiscoveryMessage {
 // ============================================================
 
 model McpServerConfig {
-  id          String   @id @default(cuid())
-  
+  id String @id @default(cuid())
+
   // Identity
-  name        String
-  serverId    String   @unique  // Unique identifier for MCP server lookup
-  
+  name     String
+  serverId String @unique // Unique identifier for MCP server lookup
+
   // Transport configuration (JSON)
   // Supported types: stdio, sse, streamable-http
   // Format: { type: "sse", url: "...", headers?: {...} }
-  transport   String   // JSON: McpTransport configuration
-  
+  transport String // JSON: McpTransport configuration
+
   // Server settings
-  enabled     Boolean  @default(true)
-  defaultRiskLevel String @default("medium") // low, medium, high
-  maxTools    Int      @default(50)
-  allowedTools String? // JSON array of allowed tool names
-  blockedTools String? // JSON array of blocked tool names
-  
+  enabled          Boolean @default(true)
+  defaultRiskLevel String  @default("medium") // low, medium, high
+  maxTools         Int     @default(50)
+  allowedTools     String? // JSON array of allowed tool names
+  blockedTools     String? // JSON array of blocked tool names
+
   // Connection state
-  connectionState String @default("disconnected") // disconnected, connecting, connected, error
+  connectionState String    @default("disconnected") // disconnected, connecting, connected, error
   lastError       String?
-  toolCount       Int    @default(0)
+  toolCount       Int       @default(0)
   lastHealthCheck DateTime?
-  
-  createdAt   DateTime @default(now())
-  updatedAt   DateTime @updatedAt
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
 }
 
 // ============================================================
@@ -1192,46 +1192,46 @@ model McpServerConfig {
 // ============================================================
 
 model VellumMemoryNode {
-  id                String   @id @default(cuid())
-  content           String
-  type              String   // episodic, semantic, procedural, emotional, prospective, behavioral, narrative
-  fidelity          String   @default("vivid") // vivid, dim, fading, gone
-  confidence        Float    @default(0.8)
-  significance      Float    @default(0.5)
-  stability         Float    @default(0.0)
-  emotionalCharge   String?  // JSON
+  id                  String                @id @default(cuid())
+  content             String
+  type                String // episodic, semantic, procedural, emotional, prospective, behavioral, narrative
+  fidelity            String                @default("vivid") // vivid, dim, fading, gone
+  confidence          Float                 @default(0.8)
+  significance        Float                 @default(0.5)
+  stability           Float                 @default(0.0)
+  emotionalCharge     String? // JSON
   sourceConversations String? // JSON array
-  sourceType        String   @default("direct")
-  narrativeRole     String?
-  scopeId           String   // per-user isolation
-  scopeType         String   @default("user") // user, team, org
-  lastAccessedAt    DateTime @default(now())
-  createdAt         DateTime @default(now())
-  updatedAt         DateTime @updatedAt
-  sourceEdges       VellumMemoryEdge[] @relation("SourceEdges")
-  targetEdges       VellumMemoryEdge[] @relation("TargetEdges")
-  triggers          VellumMemoryTrigger[]
+  sourceType          String                @default("direct")
+  narrativeRole       String?
+  scopeId             String // per-user isolation
+  scopeType           String                @default("user") // user, team, org
+  lastAccessedAt      DateTime              @default(now())
+  createdAt           DateTime              @default(now())
+  updatedAt           DateTime              @updatedAt
+  sourceEdges         VellumMemoryEdge[]    @relation("SourceEdges")
+  targetEdges         VellumMemoryEdge[]    @relation("TargetEdges")
+  triggers            VellumMemoryTrigger[]
 }
 
 model VellumMemoryEdge {
-  id           String   @id @default(cuid())
+  id           String           @id @default(cuid())
   sourceId     String
   targetId     String
-  relationship String   // caused-by, reminds-of, contradicts, depends-on, part-of, supersedes, resolved-by
-  weight       Float    @default(1.0)
+  relationship String // caused-by, reminds-of, contradicts, depends-on, part-of, supersedes, resolved-by
+  weight       Float            @default(1.0)
   scopeId      String
-  createdAt    DateTime @default(now())
+  createdAt    DateTime         @default(now())
   source       VellumMemoryNode @relation("SourceEdges", fields: [sourceId], references: [id], onDelete: Cascade)
   target       VellumMemoryNode @relation("TargetEdges", fields: [targetId], references: [id], onDelete: Cascade)
 }
 
 model VellumMemoryTrigger {
-  id        String   @id @default(cuid())
+  id        String           @id @default(cuid())
   nodeId    String
-  type      String   // temporal, semantic, event
-  condition String   // JSON
+  type      String // temporal, semantic, event
+  condition String // JSON
   scopeId   String
-  createdAt DateTime @default(now())
+  createdAt DateTime         @default(now())
   node      VellumMemoryNode @relation(fields: [nodeId], references: [id], onDelete: Cascade)
 }
 
@@ -1240,50 +1240,50 @@ model VellumMemoryTrigger {
 // ============================================================
 
 model VellumSchedule {
-  id                  String   @id @default(cuid())
-  name                String
-  mode                String   // notify, script, wake, execute
-  enabled             Boolean  @default(true)
-  cron                String?
-  timezone            String   @default("UTC")
-  activeHoursStart    Int      @default(8)
-  activeHoursEnd      Int      @default(22)
-  maxConsecutiveRuns  Int      @default(3)
-  maxDailyRuns        Int      @default(2)
-  maxRetries          Int      @default(3)
-  retryBackoffMs      Int      @default(5000)
-  prompt              String?
-  scopeId             String
-  conversationId      String?
-  lastRunAt           DateTime?
-  nextRunAt           DateTime?
-  runCount            Int      @default(0)
-  createdAt           DateTime @default(now())
-  updatedAt           DateTime @updatedAt
+  id                 String    @id @default(cuid())
+  name               String
+  mode               String // notify, script, wake, execute
+  enabled            Boolean   @default(true)
+  cron               String?
+  timezone           String    @default("UTC")
+  activeHoursStart   Int       @default(8)
+  activeHoursEnd     Int       @default(22)
+  maxConsecutiveRuns Int       @default(3)
+  maxDailyRuns       Int       @default(2)
+  maxRetries         Int       @default(3)
+  retryBackoffMs     Int       @default(5000)
+  prompt             String?
+  scopeId            String
+  conversationId     String?
+  lastRunAt          DateTime?
+  nextRunAt          DateTime?
+  runCount           Int       @default(0)
+  createdAt          DateTime  @default(now())
+  updatedAt          DateTime  @updatedAt
 }
 
 model VellumFollowUp {
-  id             String   @id @default(cuid())
+  id             String    @id @default(cuid())
   title          String
   description    String?
   dueAt          DateTime?
   channelId      String?
   conversationId String?
   scopeId        String
-  status         String   @default("pending") // pending, completed, overdue, cancelled
-  createdAt      DateTime @default(now())
+  status         String    @default("pending") // pending, completed, overdue, cancelled
+  createdAt      DateTime  @default(now())
   completedAt    DateTime?
 }
 
 model VellumSequence {
-  id           String   @id @default(cuid())
-  name         String
-  steps        String   // JSON array of SequenceStep
-  enrolledCount Int     @default(0)
-  scopeId      String
-  status       String   @default("active") // active, paused, completed
-  createdAt    DateTime @default(now())
-  updatedAt    DateTime @updatedAt
+  id            String   @id @default(cuid())
+  name          String
+  steps         String // JSON array of SequenceStep
+  enrolledCount Int      @default(0)
+  scopeId       String
+  status        String   @default("active") // active, paused, completed
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
 }
 
 // ============================================================
@@ -1291,38 +1291,38 @@ model VellumSequence {
 // ============================================================
 
 model VellumSession {
-  id             String   @id @default(cuid())
-  title          String?
-  scopeId        String
-  context        String?  // JSON
-  agentStates    String?  // JSON - per-agent state
-  pipelineState  String?  // JSON
-  memoryScopeId  String?
-  activeSkills   String?  // JSON array
-  status         String   @default("active") // active, completed, archived
-  messageCount   Int      @default(0)
-  createdAt      DateTime @default(now())
-  updatedAt      DateTime @updatedAt
-  messages       VellumMessage[]
+  id            String          @id @default(cuid())
+  title         String?
+  scopeId       String
+  context       String? // JSON
+  agentStates   String? // JSON - per-agent state
+  pipelineState String? // JSON
+  memoryScopeId String?
+  activeSkills  String? // JSON array
+  status        String          @default("active") // active, completed, archived
+  messageCount  Int             @default(0)
+  createdAt     DateTime        @default(now())
+  updatedAt     DateTime        @updatedAt
+  messages      VellumMessage[]
 }
 
 model VellumMessage {
-  id            String   @id @default(cuid())
-  sessionId     String
-  role          String   // user, assistant, system, agent
-  content       String
-  agentName     String?  // Which agent produced this
-  agentPersona  String?
-  thinking      String?  // Thinking content
+  id             String        @id @default(cuid())
+  sessionId      String
+  role           String // user, assistant, system, agent
+  content        String
+  agentName      String? // Which agent produced this
+  agentPersona   String?
+  thinking       String? // Thinking content
   thinkingTimeMs Int?
-  intent        String?
-  actions       String?  // JSON
-  toolCalls     String?  // JSON
-  toolResults   String?  // JSON
-  memoryUsed    Boolean  @default(false)
-  metadata      String?  // JSON
-  createdAt     DateTime @default(now())
-  session       VellumSession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+  intent         String?
+  actions        String? // JSON
+  toolCalls      String? // JSON
+  toolResults    String? // JSON
+  memoryUsed     Boolean       @default(false)
+  metadata       String? // JSON
+  createdAt      DateTime      @default(now())
+  session        VellumSession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
 }
 
 // ============================================================
@@ -1330,20 +1330,20 @@ model VellumMessage {
 // ============================================================
 
 model VellumMcpServer {
-  id          String   @id @default(cuid())
-  name        String
-  transportType String  // stdio, sse, streamable-http
-  transportConfig String // JSON
-  enabled     Boolean  @default(true)
-  defaultRiskLevel String @default("high")
-  maxTools    Int      @default(20)
-  allowedTools String? // JSON array
-  blockedTools String? // JSON array
-  scopeId     String
-  status      String   @default("disconnected") // connected, disconnected, error
-  lastConnectedAt DateTime?
-  createdAt   DateTime @default(now())
-  updatedAt   DateTime @updatedAt
+  id               String    @id @default(cuid())
+  name             String
+  transportType    String // stdio, sse, streamable-http
+  transportConfig  String // JSON
+  enabled          Boolean   @default(true)
+  defaultRiskLevel String    @default("high")
+  maxTools         Int       @default(20)
+  allowedTools     String? // JSON array
+  blockedTools     String? // JSON array
+  scopeId          String
+  status           String    @default("disconnected") // connected, disconnected, error
+  lastConnectedAt  DateTime?
+  createdAt        DateTime  @default(now())
+  updatedAt        DateTime  @updatedAt
 }
 
 // ============================================================
@@ -1356,96 +1356,96 @@ model VellumMcpServer {
 // auto-reconnection with configurable retry policies.
 
 model Connector {
-  id            String   @id @default(cuid())
+  id String @id @default(cuid())
 
   // ── Identity & Classification ────────────────────────────────
-  name          String                         // User-given name
-  connectorKey  String   @unique               // Unique key (e.g. "hubspot-crm-prod")
-  type          String                         // crm, communication, data_enrichment, marketing, analytics, storage, database, payment, webhook, custom
-  provider      String                         // hubspot, salesforce, slack, stripe, etc.
-  version       String   @default("1.0.0")     // Connector version
-  description   String?                        // User notes
-  category      String?                        // Sub-category grouping
-  icon          String?                        // Icon identifier or URL
-  color         String?                        // Brand color hex
-  documentationUrl String?                     // Link to docs
+  name             String // User-given name
+  connectorKey     String  @unique // Unique key (e.g. "hubspot-crm-prod")
+  type             String // crm, communication, data_enrichment, marketing, analytics, storage, database, payment, webhook, custom
+  provider         String // hubspot, salesforce, slack, stripe, etc.
+  version          String  @default("1.0.0") // Connector version
+  description      String? // User notes
+  category         String? // Sub-category grouping
+  icon             String? // Icon identifier or URL
+  color            String? // Brand color hex
+  documentationUrl String? // Link to docs
 
   // ── Connection Configuration ─────────────────────────────────
-  authType      String   @default("api_key")   // api_key, oauth2, basic_auth, bearer_token, custom, none
-  endpoint      String?                        // Base URL / endpoint
-  config        String?                        // JSON — non-secret configuration (headers, params, etc.)
-  secrets       String?                        // JSON — encrypted credentials (API keys, tokens, passwords)
-  scopes        String?                        // JSON array — OAuth scopes or permissions requested
-  headers       String?                        // JSON — custom HTTP headers
+  authType String  @default("api_key") // api_key, oauth2, basic_auth, bearer_token, custom, none
+  endpoint String? // Base URL / endpoint
+  config   String? // JSON — non-secret configuration (headers, params, etc.)
+  secrets  String? // JSON — encrypted credentials (API keys, tokens, passwords)
+  scopes   String? // JSON array — OAuth scopes or permissions requested
+  headers  String? // JSON — custom HTTP headers
 
   // ── Status & Health Monitoring ───────────────────────────────
-  status        String   @default("disconnected") // connected, disconnected, connecting, error, maintenance
-  healthStatus  String   @default("unknown")    // healthy, degraded, unhealthy, unknown
-  healthScore   Float    @default(0)             // 0-100 composite health score
+  status          String    @default("disconnected") // connected, disconnected, connecting, error, maintenance
+  healthStatus    String    @default("unknown") // healthy, degraded, unhealthy, unknown
+  healthScore     Float     @default(0) // 0-100 composite health score
   lastConnectedAt DateTime?
-  lastTestedAt  DateTime?
-  lastError     String?                         // Last error message
-  errorCount    Int      @default(0)            // Consecutive error count (reset on success)
-  totalRequests Int      @default(0)            // Lifetime request count
-  successCount  Int      @default(0)            // Lifetime success count
-  avgLatencyMs  Float    @default(0)            // Rolling average latency
+  lastTestedAt    DateTime?
+  lastError       String? // Last error message
+  errorCount      Int       @default(0) // Consecutive error count (reset on success)
+  totalRequests   Int       @default(0) // Lifetime request count
+  successCount    Int       @default(0) // Lifetime success count
+  avgLatencyMs    Float     @default(0) // Rolling average latency
 
   // ── Lifecycle & Control ──────────────────────────────────────
-  enabled       Boolean  @default(true)          // User toggle
-  autoReconnect Boolean  @default(true)          // Auto-reconnect on failure
-  maxRetries    Int      @default(3)             // Max retry attempts
-  retryDelayMs  Int      @default(1000)          // Base retry delay (exponential backoff)
-  rateLimitPerMin Int    @default(60)            // Rate limit override
-  timeoutMs     Int      @default(30000)         // Request timeout
+  enabled         Boolean @default(true) // User toggle
+  autoReconnect   Boolean @default(true) // Auto-reconnect on failure
+  maxRetries      Int     @default(3) // Max retry attempts
+  retryDelayMs    Int     @default(1000) // Base retry delay (exponential backoff)
+  rateLimitPerMin Int     @default(60) // Rate limit override
+  timeoutMs       Int     @default(30000) // Request timeout
 
   // ── Integration Hooks ────────────────────────────────────────
-  webhookUrl    String?                         // Connector's webhook URL for inbound events
-  webhookSecret String?                         // Webhook verification secret
-  eventSubscriptions String?                    // JSON array — subscribed event types
-  syncSchedule  String?                         // Cron expression for periodic sync
-  lastSyncAt    DateTime?                       // Last successful sync timestamp
-  syncIntervalMs Int?                           // Auto-sync interval in milliseconds
+  webhookUrl         String? // Connector's webhook URL for inbound events
+  webhookSecret      String? // Webhook verification secret
+  eventSubscriptions String? // JSON array — subscribed event types
+  syncSchedule       String? // Cron expression for periodic sync
+  lastSyncAt         DateTime? // Last successful sync timestamp
+  syncIntervalMs     Int? // Auto-sync interval in milliseconds
 
   // ── Data Mapping & Transform ─────────────────────────────────
-  fieldMappings String?                         // JSON — field mapping config (source → target)
-  dataTransform String?                         // JSON — data transformation rules
-  inboundSchema String?                         // JSON — expected inbound data schema
-  outboundSchema String?                        // JSON — expected outbound data schema
+  fieldMappings  String? // JSON — field mapping config (source → target)
+  dataTransform  String? // JSON — data transformation rules
+  inboundSchema  String? // JSON — expected inbound data schema
+  outboundSchema String? // JSON — expected outbound data schema
 
   // ── Metadata & Ownership ─────────────────────────────────────
-  tags          String?                         // JSON array — user tags
-  ownerId       String?                         // User who created/owns this connector
-  environment   String   @default("production") // production, staging, development, sandbox
-  priority      String   @default("normal")     // critical, high, normal, low
-  isManaged     Boolean  @default(false)         // Platform-managed (cannot delete)
-  isTemplate    Boolean  @default(false)         // Is this a template connector?
+  tags        String? // JSON array — user tags
+  ownerId     String? // User who created/owns this connector
+  environment String  @default("production") // production, staging, development, sandbox
+  priority    String  @default("normal") // critical, high, normal, low
+  isManaged   Boolean @default(false) // Platform-managed (cannot delete)
+  isTemplate  Boolean @default(false) // Is this a template connector?
 
-  createdAt     DateTime @default(now())
-  updatedAt     DateTime @updatedAt
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
 
-  events        ConnectorEvent[]
+  events ConnectorEvent[]
 }
 
 model ConnectorEvent {
-  id           String   @id @default(cuid())
-  connectorId  String
-  connector    Connector @relation(fields: [connectorId], references: [id], onDelete: Cascade)
+  id          String    @id @default(cuid())
+  connectorId String
+  connector   Connector @relation(fields: [connectorId], references: [id], onDelete: Cascade)
 
   // ── Event Details ────────────────────────────────────────────
-  eventType    String                         // connect, disconnect, test, sync, error, webhook, config_change, enable, disable, health_check, rate_limit, auth_refresh
-  severity     String   @default("info")      // debug, info, warn, error, critical
-  message      String                         // Human-readable description
-  details      String?                        // JSON — structured event data
-  errorCode    String?                        // Error code if applicable
-  source       String   @default("system")    // system, user, agent, connector, webhook
+  eventType String // connect, disconnect, test, sync, error, webhook, config_change, enable, disable, health_check, rate_limit, auth_refresh
+  severity  String  @default("info") // debug, info, warn, error, critical
+  message   String // Human-readable description
+  details   String? // JSON — structured event data
+  errorCode String? // Error code if applicable
+  source    String  @default("system") // system, user, agent, connector, webhook
 
   // ── Request Context ──────────────────────────────────────────
-  requestId    String?                        // Correlation ID
-  durationMs   Int?                           // Duration in milliseconds
-  statusCode   Int?                           // HTTP status code if applicable
-  ipAddress    String?                        // Source IP if applicable
+  requestId  String? // Correlation ID
+  durationMs Int? // Duration in milliseconds
+  statusCode Int? // HTTP status code if applicable
+  ipAddress  String? // Source IP if applicable
 
-  createdAt    DateTime @default(now())
+  createdAt DateTime @default(now())
 }
 
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -1453,156 +1453,156 @@ model ConnectorEvent {
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
 model WorkforceAgent {
-  id          String   @id @default(cuid())
+  id String @id @default(cuid())
 
   // ── Identity ────────────────────────────────────────────────────
-  name        String                         // e.g. "Senior Full-Stack Engineer"
-  slug        String   @unique               // e.g. "fullstack-engineer"
-  role        String                         // e.g. "Engineering", "AI Research", "Sales"
-  department  String                         // e.g. "Engineering", "Marketing", "Customer Success"
-  description String                         // Full role description
-  persona     String?                        // JSON — persona traits, tone, expertise
-  avatar      String?                        // Avatar emoji or icon name
-  color       String   @default("#10b981")   // Brand color for UI
+  name        String // e.g. "Senior Full-Stack Engineer"
+  slug        String  @unique // e.g. "fullstack-engineer"
+  role        String // e.g. "Engineering", "AI Research", "Sales"
+  department  String // e.g. "Engineering", "Marketing", "Customer Success"
+  description String // Full role description
+  persona     String? // JSON — persona traits, tone, expertise
+  avatar      String? // Avatar emoji or icon name
+  color       String  @default("#10b981") // Brand color for UI
 
   // ── Capabilities ────────────────────────────────────────────────
-  skills      String?                        // JSON array — skill names
-  tools       String?                        // JSON array — available tools (code, search, deploy, etc.)
-  mcpServers  String?                        // JSON array — MCP connection endpoints
-  ragSources  String?                        // JSON array — RAG knowledge source IDs
-  permissions String?                        // JSON array — permission scopes
-  expertise   String?                        // JSON array — areas of deep expertise
+  skills      String? // JSON array — skill names
+  tools       String? // JSON array — available tools (code, search, deploy, etc.)
+  mcpServers  String? // JSON array — MCP connection endpoints
+  ragSources  String? // JSON array — RAG knowledge source IDs
+  permissions String? // JSON array — permission scopes
+  expertise   String? // JSON array — areas of deep expertise
 
   // ── Configuration ───────────────────────────────────────────────
-  model       String   @default("glm-4.6v-flash")  // LLM model
-  temperature Float    @default(0.7)
-  maxTokens   Int      @default(4096)
-  systemPrompt String?                        // Custom system prompt
-  config      String?                        // JSON — additional config
+  model        String  @default("glm-4.6v-flash") // LLM model
+  temperature  Float   @default(0.7)
+  maxTokens    Int     @default(4096)
+  systemPrompt String? // Custom system prompt
+  config       String? // JSON — additional config
 
   // ── Status & Health ─────────────────────────────────────────────
-  status      String   @default("active")    // active, idle, busy, paused, error, offboarding
-  health      String   @default("healthy")   // healthy, degraded, unhealthy, critical
-  healthScore Int      @default(100)         // 0-100
+  status      String @default("active") // active, idle, busy, paused, error, offboarding
+  health      String @default("healthy") // healthy, degraded, unhealthy, critical
+  healthScore Int    @default(100) // 0-100
 
   // ── Metrics ─────────────────────────────────────────────────────
-  tasksCompleted    Int      @default(0)
-  tasksInProgress   Int      @default(0)
-  tasksFailed       Int      @default(0)
-  totalTokensUsed   Int      @default(0)
-  avgResponseMs     Int      @default(0)
-  successRate       Float    @default(1.0)
-  uptimeMinutes     Int      @default(0)
-  lastActiveAt      DateTime?
+  tasksCompleted  Int       @default(0)
+  tasksInProgress Int       @default(0)
+  tasksFailed     Int       @default(0)
+  totalTokensUsed Int       @default(0)
+  avgResponseMs   Int       @default(0)
+  successRate     Float     @default(1.0)
+  uptimeMinutes   Int       @default(0)
+  lastActiveAt    DateTime?
 
   // ── Work Schedule ───────────────────────────────────────────────
-  scheduleType     String   @default("always_on")  // always_on, scheduled, on_demand
-  scheduleCron     String?                          // Cron expression for scheduled
-  maxConcurrentTasks Int    @default(3)
-  priority         String   @default("normal")     // critical, high, normal, low
+  scheduleType       String  @default("always_on") // always_on, scheduled, on_demand
+  scheduleCron       String? // Cron expression for scheduled
+  maxConcurrentTasks Int     @default(3)
+  priority           String  @default("normal") // critical, high, normal, low
 
   // ── Ownership ───────────────────────────────────────────────────
-  ownerId     String?
-  isManaged   Boolean  @default(true)        // Platform-managed agent
+  ownerId   String?
+  isManaged Boolean @default(true) // Platform-managed agent
 
-  createdAt   DateTime @default(now())
-  updatedAt   DateTime @updatedAt
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
 
-  tasks       WorkforceTask[]
-  sessions    WorkforceSession[]
-  documents   WorkforceDocument[]
+  tasks        WorkforceTask[]
+  sessions     WorkforceSession[]
+  documents    WorkforceDocument[]
   chatMessages WorkforceChatMessage[]
-  logs        WorkforceLog[]
+  logs         WorkforceLog[]
 }
 
 model WorkforceTask {
-  id          String   @id @default(cuid())
-  agentId     String
-  agent       WorkforceAgent @relation(fields: [agentId], references: [id], onDelete: Cascade)
+  id      String         @id @default(cuid())
+  agentId String
+  agent   WorkforceAgent @relation(fields: [agentId], references: [id], onDelete: Cascade)
 
   // ── Task Details ────────────────────────────────────────────────
   title       String
   description String?
-  taskType    String                         // code_review, feature_build, bug_fix, deploy, design, content_create, research, analysis, outreach, support, monitoring, incident_response
-  priority    String   @default("normal")    // critical, high, normal, low
-  status      String   @default("pending")   // pending, assigned, running, completed, failed, blocked (external dependency), cancelled
+  taskType    String // code_review, feature_build, bug_fix, deploy, design, content_create, research, analysis, outreach, support, monitoring, incident_response
+  priority    String  @default("normal") // critical, high, normal, low
+  status      String  @default("pending") // pending, assigned, running, completed, failed, blocked (external dependency), cancelled
 
   // ── Input/Output ────────────────────────────────────────────────
-  input       String?                        // JSON — task input data
-  output      String?                        // JSON — task output/result
-  error       String?                        // Error message if failed
+  input  String? // JSON — task input data
+  output String? // JSON — task output/result
+  error  String? // Error message if failed
 
   // ── Execution ───────────────────────────────────────────────────
-  sessionId   String?                        // Associated session ID
-  parentTaskId String?                       // For sub-tasks
-  progress    Int      @default(0)           // 0-100
-  stepsTotal  Int      @default(0)
-  stepsCompleted Int   @default(0)
-  tokensUsed  Int      @default(0)
-  durationMs  Int?                           // Total execution time
+  sessionId      String? // Associated session ID
+  parentTaskId   String? // For sub-tasks
+  progress       Int     @default(0) // 0-100
+  stepsTotal     Int     @default(0)
+  stepsCompleted Int     @default(0)
+  tokensUsed     Int     @default(0)
+  durationMs     Int? // Total execution time
 
   // ── Scheduling ──────────────────────────────────────────────────
-  scheduledAt DateTime?                      // When to execute (for scheduled tasks)
+  scheduledAt DateTime? // When to execute (for scheduled tasks)
   startedAt   DateTime?
   completedAt DateTime?
-  dueDate     DateTime?                      // Deadline
+  dueDate     DateTime? // Deadline
 
   // ── Context ─────────────────────────────────────────────────────
-  relatedEntityType String?                  // lead, campaign, connector, etc.
-  relatedEntityId   String?                  // ID of related entity
-  tags        String?                        // JSON array — task tags
+  relatedEntityType String? // lead, campaign, connector, etc.
+  relatedEntityId   String? // ID of related entity
+  tags              String? // JSON array — task tags
 
-  createdAt   DateTime @default(now())
-  updatedAt   DateTime @updatedAt
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
 }
 
 model WorkforceSession {
-  id          String   @id @default(cuid())
-  agentId     String
-  agent       WorkforceAgent @relation(fields: [agentId], references: [id], onDelete: Cascade)
+  id      String         @id @default(cuid())
+  agentId String
+  agent   WorkforceAgent @relation(fields: [agentId], references: [id], onDelete: Cascade)
 
   // ── Session Details ─────────────────────────────────────────────
-  purpose     String                         // What this session is for
-  status      String   @default("active")    // active, idle, completed, expired
+  purpose String // What this session is for
+  status  String @default("active") // active, idle, completed, expired
 
   // ── Conversation ────────────────────────────────────────────────
-  messages    String?                        // JSON array — chat messages
-  context     String?                        // JSON — session context/state
-  summary     String?                        // AI-generated session summary
+  messages String? // JSON array — chat messages
+  context  String? // JSON — session context/state
+  summary  String? // AI-generated session summary
 
   // ── Metrics ─────────────────────────────────────────────────────
-  messageCount  Int      @default(0)
-  tokensUsed    Int      @default(0)
-  tasksCompleted Int     @default(0)
-  tasksFailed    Int     @default(0)
+  messageCount   Int @default(0)
+  tokensUsed     Int @default(0)
+  tasksCompleted Int @default(0)
+  tasksFailed    Int @default(0)
 
-  startedAt   DateTime @default(now())
-  endedAt     DateTime?
-  lastActivityAt DateTime @default(now())
+  startedAt      DateTime  @default(now())
+  endedAt        DateTime?
+  lastActivityAt DateTime  @default(now())
 }
 
 model WorkforceDocument {
-  id          String   @id @default(cuid())
-  agentId     String
-  agent       WorkforceAgent @relation(fields: [agentId], references: [id], onDelete: Cascade)
+  id      String         @id @default(cuid())
+  agentId String
+  agent   WorkforceAgent @relation(fields: [agentId], references: [id], onDelete: Cascade)
 
   // ── Document Details ────────────────────────────────────────────
-  title       String
-  category    String                         // sop, runbook, playbook, reference, training, knowledge
-  content     String                         // Full document content (markdown)
-  tags        String?                        // JSON array — document tags
+  title    String
+  category String // sop, runbook, playbook, reference, training, knowledge
+  content  String // Full document content (markdown)
+  tags     String? // JSON array — document tags
 
   // ── RAG Integration ─────────────────────────────────────────────
-  sourceType  String   @default("manual")    // manual, auto_generated, scraped, rag_indexed
-  chunkCount  Int      @default(0)
+  sourceType      String @default("manual") // manual, auto_generated, scraped, rag_indexed
+  chunkCount      Int    @default(0)
   embeddingStatus String @default("pending") // pending, indexed, failed
 
   // ── Versioning ──────────────────────────────────────────────────
-  version     Int      @default(1)
-  isLatest    Boolean  @default(true)
+  version  Int     @default(1)
+  isLatest Boolean @default(true)
 
-  createdAt   DateTime @default(now())
-  updatedAt   DateTime @updatedAt
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
 }
 
 // ── Enrichment Job ──────────────────────────────────────────────────────────
@@ -1613,18 +1613,18 @@ model EnrichmentJob {
   id              String   @id @default(cuid())
   fileName        String
   fileSize        Int      @default(0)
-  originalData    String   // JSON array of original CSV rows
-  enrichedData    String   // JSON array of enriched rows (updated as rows are processed)
-  headers         String   // JSON array of original column headers
-  enrichedHeaders String   // JSON array of headers including new enrichment columns
-  instructions    String?  // User's enrichment instructions
+  originalData    String // JSON array of original CSV rows
+  enrichedData    String // JSON array of enriched rows (updated as rows are processed)
+  headers         String // JSON array of original column headers
+  enrichedHeaders String // JSON array of headers including new enrichment columns
+  instructions    String? // User's enrichment instructions
   status          String   @default("pending") // pending, analyzing, enriching, paused, completed, failed
   totalRows       Int      @default(0)
   processedRows   Int      @default(0)
   currentRow      Int      @default(0)
   errorMessage    String?
-  chatHistory     String   @default("[]")  // JSON array of chat messages
-  enrichmentPlan  String?  // JSON object with newColumns, strategy, searchQueries
+  chatHistory     String   @default("[]") // JSON array of chat messages
+  enrichmentPlan  String? // JSON object with newColumns, strategy, searchQueries
   createdAt       DateTime @default(now())
   updatedAt       DateTime @updatedAt
 }
@@ -1634,20 +1634,20 @@ model EnrichmentJob {
 // history for the Office Chat feature, including agent-to-agent comms.
 
 model WorkforceChatMessage {
-  id          String   @id @default(cuid())
-  agentId     String                         // The agent this message belongs to
-  agent       WorkforceAgent @relation(fields: [agentId], references: [id], onDelete: Cascade)
+  id      String         @id @default(cuid())
+  agentId String // The agent this message belongs to
+  agent   WorkforceAgent @relation(fields: [agentId], references: [id], onDelete: Cascade)
 
   // Message details
-  role        String                         // user, assistant, system, agent_comm
-  content     String                         // The message text
-  fromAgent   String?                        // For agent_comm: slug of the sending agent
-  toAgent     String?                        // For agent_comm: slug of the receiving agent
-  messageType String   @default("text")      // text, status_update, task_update, alert, system
-  metadata    String?                        // JSON — additional context (taskId, sessionId, etc.)
+  role        String // user, assistant, system, agent_comm
+  content     String // The message text
+  fromAgent   String? // For agent_comm: slug of the sending agent
+  toAgent     String? // For agent_comm: slug of the receiving agent
+  messageType String  @default("text") // text, status_update, task_update, alert, system
+  metadata    String? // JSON — additional context (taskId, sessionId, etc.)
 
   // Timestamps
-  createdAt   DateTime @default(now())
+  createdAt DateTime @default(now())
 
   // Index for efficient queries
   @@index([agentId, createdAt])
@@ -1660,28 +1660,28 @@ model WorkforceChatMessage {
 // self-learning/adaptation.
 
 model WorkforceLog {
-  id          String   @id @default(cuid())
-  agentId     String                         // The agent this log entry belongs to
-  agent       WorkforceAgent @relation(fields: [agentId], references: [id], onDelete: Cascade)
+  id      String         @id @default(cuid())
+  agentId String // The agent this log entry belongs to
+  agent   WorkforceAgent @relation(fields: [agentId], references: [id], onDelete: Cascade)
 
   // Time-based indexing (for year/month/day/hour queries)
-  logDate     DateTime                       // Full timestamp of the event
-  year        Int                            // e.g., 2026
-  month       Int                            // 1-12
-  day         Int                            // 1-31
-  hour        Int                            // 0-23
-  dayOfWeek   Int                            // 0=Sunday, 6=Saturday
+  logDate   DateTime // Full timestamp of the event
+  year      Int // e.g., 2026
+  month     Int // 1-12
+  day       Int // 1-31
+  hour      Int // 0-23
+  dayOfWeek Int // 0=Sunday, 6=Saturday
 
   // Log details
-  level       String   @default("info")      // debug, info, warn, error, critical
-  category    String                         // task, chat, health, deploy, enrich, discover, system, decision
-  action      String                         // What happened (e.g., "completed_task", "sent_message")
-  description String                         // Human-readable description
-  details     String?                        // JSON — structured data (taskId, result, metrics, etc.)
-  duration    Int?                           // Duration in milliseconds (if applicable)
+  level       String  @default("info") // debug, info, warn, error, critical
+  category    String // task, chat, health, deploy, enrich, discover, system, decision
+  action      String // What happened (e.g., "completed_task", "sent_message")
+  description String // Human-readable description
+  details     String? // JSON — structured data (taskId, result, metrics, etc.)
+  duration    Int? // Duration in milliseconds (if applicable)
 
   // Timestamps
-  createdAt   DateTime @default(now())
+  createdAt DateTime @default(now())
 
   // Indexes for efficient time-based queries
   @@index([agentId, year, month, day, hour])
@@ -1695,43 +1695,43 @@ model WorkforceLog {
 // page, model, document, asset, etc.) with full versioning and audit trail.
 
 model PlatformToken {
-  id            String   @id @default(cuid())
+  id String @id @default(cuid())
 
   // ── Identity ──────────────────────────────────────────────────────
-  tokenKey      String   @unique              // e.g., "api:campaigns:stream", "component:workforce:office-chat"
-  name          String                         // Human-readable name
-  category      String                         // api, component, page, model, agent, feature, asset, business, config, doc
-  subcategory   String?                        // e.g., "workforce", "campaigns", "auth", "blog"
-  description   String?                        // What this token represents
+  tokenKey    String  @unique // e.g., "api:campaigns:stream", "component:workforce:office-chat"
+  name        String // Human-readable name
+  category    String // api, component, page, model, agent, feature, asset, business, config, doc
+  subcategory String? // e.g., "workforce", "campaigns", "auth", "blog"
+  description String? // What this token represents
 
   // ── Metadata ──────────────────────────────────────────────────────
-  filePath      String?                        // Source file path (for code tokens)
-  route         String?                        // URL route (for pages and APIs)
-  prismaModel   String?                        // Prisma model name (for data models)
-  dependencies  String?                        // JSON array of tokenKeys this depends on
-  tags          String?                        // JSON array of tags
+  filePath     String? // Source file path (for code tokens)
+  route        String? // URL route (for pages and APIs)
+  prismaModel  String? // Prisma model name (for data models)
+  dependencies String? // JSON array of tokenKeys this depends on
+  tags         String? // JSON array of tags
 
   // ── Versioning ────────────────────────────────────────────────────
-  version       Int      @default(1)            // Current version (increments on update)
-  status        String   @default("active")     // active, deprecated, removed, planned
+  version Int    @default(1) // Current version (increments on update)
+  status  String @default("active") // active, deprecated, removed, planned
 
   // ── Audit ──────────────────────────────────────────────────────────
-  lastScannedAt DateTime?                       // When the codebase scanner last verified this
-  lastModifiedAt DateTime?                      // When the underlying file/entity was last modified
-  modifiedBy    String?                         // Who/what made the last change (agent slug, user, system)
-  changeLog     String?                         // JSON array of {version, timestamp, changedBy, description}
+  lastScannedAt  DateTime? // When the codebase scanner last verified this
+  lastModifiedAt DateTime? // When the underlying file/entity was last modified
+  modifiedBy     String? // Who/what made the last change (agent slug, user, system)
+  changeLog      String? // JSON array of {version, timestamp, changedBy, description}
 
   // ── Business Context ───────────────────────────────────────────────
-  businessValue String?                        // What business value does this provide?
-  owner         String?                        // Owning department or agent slug
-  priority      String   @default("normal")     // critical, high, normal, low
+  businessValue String? // What business value does this provide?
+  owner         String? // Owning department or agent slug
+  priority      String  @default("normal") // critical, high, normal, low
 
   // ── Timestamps ─────────────────────────────────────────────────────
-  createdAt     DateTime @default(now())
-  updatedAt     DateTime @updatedAt
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
 
   // ── Relations ──────────────────────────────────────────────────────
-  audits        PlatformTokenAudit[]
+  audits PlatformTokenAudit[]
 
   // ── Indexes ─────────────────────────────────────────────────────────
   @@index([category, subcategory])
@@ -1744,21 +1744,21 @@ model PlatformToken {
 // Every change to a PlatformToken is recorded here for full auditability.
 
 model PlatformTokenAudit {
-  id            String   @id @default(cuid())
-  tokenId       String
-  token         PlatformToken @relation(fields: [tokenId], references: [id], onDelete: Cascade)
+  id      String        @id @default(cuid())
+  tokenId String
+  token   PlatformToken @relation(fields: [tokenId], references: [id], onDelete: Cascade)
 
   // ── Audit Details ─────────────────────────────────────────────────
-  action        String                         // created, updated, deprecated, removed, scanned, verified
-  fieldChanged  String?                        // Which field was changed (for updates)
-  oldValue      String?                        // Previous value (for updates)
-  newValue      String?                        // New value (for updates)
-  description   String?                        // Human-readable description of the change
-  changedBy     String?                        // Who/what made the change (agent slug, user email, system)
-  version       Int                            // The token version after this change
+  action       String // created, updated, deprecated, removed, scanned, verified
+  fieldChanged String? // Which field was changed (for updates)
+  oldValue     String? // Previous value (for updates)
+  newValue     String? // New value (for updates)
+  description  String? // Human-readable description of the change
+  changedBy    String? // Who/what made the change (agent slug, user email, system)
+  version      Int // The token version after this change
 
   // ── Timestamps ─────────────────────────────────────────────────────
-  createdAt     DateTime @default(now())
+  createdAt DateTime @default(now())
 
   // ── Indexes ─────────────────────────────────────────────────────────
   @@index([tokenId, createdAt])
@@ -1771,26 +1771,26 @@ model PlatformTokenAudit {
 // ═══════════════════════════════════════════════════════════════════
 
 model AutoresearchJob {
-  id                String   @id @default(cuid())
-  name              String
-  bodyName          String   @default("custom")
-  bodyText          String
-  verifierText      String   @default("")
-  strategies        String   @default("[]")
-  status            String   @default("draft")
-  currentStrategy   String?
-  currentIteration  Int      @default(0)
-  totalExperiments  Int      @default(0)
-  bestScore         Float    @default(0)
-  baselineScore     Float    @default(0)
-  maxIterations     Int      @default(3)
-  chatHistory       String   @default("[]")
-  errorMessage      String?
-  createdAt         DateTime @default(now())
-  updatedAt         DateTime @updatedAt
+  id               String   @id @default(cuid())
+  name             String
+  bodyName         String   @default("custom")
+  bodyText         String
+  verifierText     String   @default("")
+  strategies       String   @default("[]")
+  status           String   @default("draft")
+  currentStrategy  String?
+  currentIteration Int      @default(0)
+  totalExperiments Int      @default(0)
+  bestScore        Float    @default(0)
+  baselineScore    Float    @default(0)
+  maxIterations    Int      @default(3)
+  chatHistory      String   @default("[]")
+  errorMessage     String?
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @updatedAt
 
-  experiments       AutoresearchExperiment[]
-  fragments         AutoresearchFragment[]
+  experiments AutoresearchExperiment[]
+  fragments   AutoresearchFragment[]
 
   @@index([status, createdAt])
 }
@@ -1816,8 +1816,8 @@ model AutoresearchExperiment {
   createdAt          DateTime @default(now())
   updatedAt          DateTime @updatedAt
 
-  job                AutoresearchJob  @relation(fields: [jobId], references: [id], onDelete: Cascade)
-  fragments          AutoresearchFragment[]
+  job       AutoresearchJob        @relation(fields: [jobId], references: [id], onDelete: Cascade)
+  fragments AutoresearchFragment[]
 
   @@index([jobId, score])
   @@index([jobId, strategy])
@@ -1834,8 +1834,8 @@ model AutoresearchFragment {
   createdAt          DateTime @default(now())
   updatedAt          DateTime @updatedAt
 
-  job                AutoresearchJob     @relation(fields: [jobId], references: [id], onDelete: Cascade)
-  sourceExperiment   AutoresearchExperiment? @relation(fields: [sourceExperimentId], references: [id], onDelete: Cascade)
+  job              AutoresearchJob         @relation(fields: [jobId], references: [id], onDelete: Cascade)
+  sourceExperiment AutoresearchExperiment? @relation(fields: [sourceExperimentId], references: [id], onDelete: Cascade)
 
   @@index([jobId, kind, score])
 }
@@ -1897,8 +1897,8 @@ model Dataset {
   createdAt         DateTime @default(now())
   updatedAt         DateTime @updatedAt
 
-  columns           DatasetColumn[]
-  embeddings        DatasetEmbedding[]
+  columns    DatasetColumn[]
+  embeddings DatasetEmbedding[]
 
   @@index([userId, createdAt])
   @@index([fileHash])
@@ -1918,22 +1918,22 @@ model DatasetColumn {
   semanticType String?
   createdAt    DateTime @default(now())
 
-  dataset      Dataset  @relation(fields: [datasetId], references: [id], onDelete: Cascade)
+  dataset Dataset @relation(fields: [datasetId], references: [id], onDelete: Cascade)
 
   @@index([datasetId, index])
 }
 
 model DatasetEmbedding {
-  id          String   @id @default(cuid())
-  datasetId   String
-  chunkIndex  Int      @default(0)
-  content     String   @default("")
-  rowRange    String?
-  embedding   String   @default("[]")
-  tokenCount  Int      @default(0)
-  createdAt   DateTime @default(now())
+  id         String   @id @default(cuid())
+  datasetId  String
+  chunkIndex Int      @default(0)
+  content    String   @default("")
+  rowRange   String?
+  embedding  String   @default("[]")
+  tokenCount Int      @default(0)
+  createdAt  DateTime @default(now())
 
-  dataset     Dataset  @relation(fields: [datasetId], references: [id], onDelete: Cascade)
+  dataset Dataset @relation(fields: [datasetId], references: [id], onDelete: Cascade)
 
   @@index([datasetId, chunkIndex])
 }
@@ -1973,38 +1973,38 @@ model BillingPlan {
   createdAt           DateTime @default(now())
   updatedAt           DateTime @updatedAt
 
-  subscriptions       Subscription[]
+  subscriptions Subscription[]
 
   @@index([clientType, sortOrder])
 }
 
 model Subscription {
-  id                     String    @id @default(cuid())
-  planId                 String
-  clientType             String    @default("b2b")
-  clientName             String?
-  clientEmail            String?
-  billingCycle           String    @default("monthly")
-  status                 String    @default("active")
-  currentPeriodStart     DateTime?
-  currentPeriodEnd       DateTime?
-  nextBillingDate        DateTime?
-  apiKey                 String?
-  apiEnabled             Boolean   @default(true)
-  cancelAtPeriodEnd      Boolean   @default(false)
-  currentSpend           Float     @default(0)
-  totalBilled            Float     @default(0)
-  apiCallsUsed           Int       @default(0)
-  tokensUsed             Int       @default(0)
-  leadsProcessed         Int       @default(0)
-  enrichmentsProcessed   Int       @default(0)
-  setterConversationsUsed Int      @default(0)
-  createdAt              DateTime  @default(now())
-  updatedAt              DateTime  @updatedAt
+  id                      String    @id @default(cuid())
+  planId                  String
+  clientType              String    @default("b2b")
+  clientName              String?
+  clientEmail             String?
+  billingCycle            String    @default("monthly")
+  status                  String    @default("active")
+  currentPeriodStart      DateTime?
+  currentPeriodEnd        DateTime?
+  nextBillingDate         DateTime?
+  apiKey                  String?
+  apiEnabled              Boolean   @default(true)
+  cancelAtPeriodEnd       Boolean   @default(false)
+  currentSpend            Float     @default(0)
+  totalBilled             Float     @default(0)
+  apiCallsUsed            Int       @default(0)
+  tokensUsed              Int       @default(0)
+  leadsProcessed          Int       @default(0)
+  enrichmentsProcessed    Int       @default(0)
+  setterConversationsUsed Int       @default(0)
+  createdAt               DateTime  @default(now())
+  updatedAt               DateTime  @updatedAt
 
-  plan                   BillingPlan        @relation(fields: [planId], references: [id], onDelete: Restrict)
-  billingEvents          BillingEvent[]
-  consumptionRecords     ConsumptionRecord[]
+  plan               BillingPlan         @relation(fields: [planId], references: [id], onDelete: Restrict)
+  billingEvents      BillingEvent[]
+  consumptionRecords ConsumptionRecord[]
 
   @@index([clientType, status])
   @@index([apiKey])
@@ -2019,7 +2019,7 @@ model BillingEvent {
   metadata       String?
   createdAt      DateTime @default(now())
 
-  subscription   Subscription? @relation(fields: [subscriptionId], references: [id], onDelete: SetNull)
+  subscription Subscription? @relation(fields: [subscriptionId], references: [id], onDelete: SetNull)
 
   @@index([subscriptionId, createdAt])
   @@index([eventType, createdAt])
@@ -2039,7 +2039,120 @@ model ConsumptionRecord {
   billed             Boolean   @default(false)
   createdAt          DateTime  @default(now())
 
-  subscription       Subscription @relation(fields: [subscriptionId], references: [id], onDelete: Cascade)
+  subscription Subscription @relation(fields: [subscriptionId], references: [id], onDelete: Cascade)
 
   @@index([subscriptionId, billed, createdAt])
+}
+
+// ═══════════════════════════════════════════════════════════════════
+// Email Ops Console — founder-only agentic email workspace
+// (Atomic Mail integration: one real @atomicmail.ai inbox per agent)
+// ═══════════════════════════════════════════════════════════════════
+
+// Founder / admin account for the Email Ops Console. Credentials are
+// provisioned from EMAIL_CONSOLE_* env vars (or the documented founder
+// defaults) on first login attempt; passwords are stored scrypt-hashed.
+
+model EmailOpsAdmin {
+  id           String    @id @default(cuid())
+  username     String    @unique
+  displayName  String    @default("Founder")
+  role         String    @default("founder")
+  passwordHash String
+  passwordSalt String
+  lastLoginAt  DateTime?
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+
+  sessions EmailOpsSession[]
+
+  @@index([username, role])
+}
+
+// Server-side sessions for the console (revocable, survive restarts).
+// The cookie carries the raw token; only its sha256 hash is stored.
+
+model EmailOpsSession {
+  id         String        @id @default(cuid())
+  adminId    String
+  admin      EmailOpsAdmin @relation(fields: [adminId], references: [id], onDelete: Cascade)
+  tokenHash  String        @unique
+  expiresAt  DateTime
+  lastSeenAt DateTime      @default(now())
+  ip         String?
+  userAgent  String?
+  revokedAt  DateTime?
+  createdAt  DateTime      @default(now())
+
+  @@index([adminId, expiresAt])
+}
+
+// Per-agent mailbox operational state (sync health + independent quota use).
+
+model AgentMailboxState {
+  slug            String    @unique
+  email           String
+  purpose         String    @default("")
+  status          String    @default("active")
+  provisionedAt   DateTime  @default(now())
+  lastSyncAt      DateTime?
+  lastSyncError   String?
+  lastSyncCount   Int       @default(0)
+  lastCycleAt     DateTime?
+  lastCycleAction String?
+  // Independent per-account quota tracking (each agent = own account).
+  sendsToday      Int       @default(0)
+  sendsDayStart   DateTime  @default(now())
+  totalSent       Int       @default(0)
+  totalReceived   Int       @default(0)
+  lastMessageAt   DateTime?
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+
+  @@index([email])
+  @@index([status])
+}
+
+// Locally cached messages (the console reads from cache; a sync pulls the
+// live inbox over JMAP). Both directions are cached so a thread shows the
+// agent's sent mail as well as what it received.
+
+model CachedEmail {
+  id          String    @id @default(cuid())
+  mailboxSlug String
+  emailId     String
+  direction   String    @default("inbound") // inbound | outbound
+  fromAddress String    @default("")
+  fromName    String    @default("")
+  toAddresses String    @default("[]") // JSON array of {email,name}
+  subject     String    @default("")
+  preview     String    @default("")
+  textBody    String?
+  htmlBody    String?
+  receivedAt  DateTime  @default(now())
+  seen        Boolean   @default(false)
+  readAt      DateTime?
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+
+  @@unique([mailboxSlug, emailId])
+  @@index([mailboxSlug, receivedAt])
+  @@index([mailboxSlug, seen])
+}
+
+// Activity ledger — "what's cooking under the email hood": every agentic
+// mail operation (sends, cycles, syncs, logins, admin actions) is recorded.
+
+model EmailOpsLog {
+  id        String   @id @default(cuid())
+  agentSlug String   @default("system")
+  action    String // send | cycle | cycle-batch | sync | login | logout | login-failed | compose | sync-error
+  summary   String   @default("")
+  detail    String? // JSON payload
+  status    String   @default("ok") // ok | error | info
+  createdAt DateTime @default(now())
+
+  @@index([agentSlug, createdAt])
+  @@index([action, createdAt])
+  @@index([createdAt])
 }

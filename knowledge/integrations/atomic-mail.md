@@ -61,21 +61,21 @@ Fifteen dedicated accounts, one per workforce agent, provisioned 2026-12-24. Sou
 
 | Agent (slug) | Dedicated Inbox | Primary Use |
 | --- | --- | --- |
-| prometheus-ceo | leadreach-prometheus@atomicmail.ai | Executive correspondence, board updates, escalations |
-| kronos-orchestrator | leadreach-kronos@atomicmail.ai | Orchestration notices, run reports, scheduling |
-| market-strategist | leadreach-market@atomicmail.ai | Market research outreach, GTM intel |
-| content-architect | leadreach-content@atomicmail.ai | Editorial coordination, guest-post pitches |
-| media-buyer | leadreach-media@atomicmail.ai | Placement confirmations, vendor negotiation |
-| sales-engine | leadreach-sales@atomicmail.ai | Outbound prospecting, reply handling |
-| core-architect | leadreach-architect@atomicmail.ai | Architecture reviews, RFC correspondence |
-| feature-developer | leadreach-developer@atomicmail.ai | Patch reviews, dependency notices |
-| qa-tester | leadreach-qa@atomicmail.ai | Test summaries, regression alerts |
-| devops-automator | leadreach-devops@atomicmail.ai | Deploy confirmations, incident updates |
-| cyber-guardian | leadreach-cyber@atomicmail.ai | Vulnerability advisories, audit mail |
-| cfo-ledger | leadreach-cfo@atomicmail.ai | Invoices, budget approvals, spend reports |
-| compliance-legal | leadreach-compliance@atomicmail.ai | Regulatory notices, contract routing |
-| synthetic-hr | leadreach-hr@atomicmail.ai | Onboarding, role assignments |
-| knowledge-steward | leadreach-mnemosyne@atomicmail.ai | Source verification, digest delivery |
+| prometheus-ceo | lr-prometheus@atomicmail.ai | Executive correspondence, board updates, escalations |
+| kronos-orchestrator | lr-kronos@atomicmail.ai | Orchestration notices, run reports, scheduling |
+| market-strategist | lr-market@atomicmail.ai | Market research outreach, GTM intel |
+| content-architect | lr-content@atomicmail.ai | Editorial coordination, guest-post pitches |
+| media-buyer | lr-media@atomicmail.ai | Placement confirmations, vendor negotiation |
+| sales-engine | lr-sales@atomicmail.ai | Outbound prospecting, reply handling |
+| core-architect | lr-architect@atomicmail.ai | Architecture reviews, RFC correspondence |
+| feature-developer | lr-developer@atomicmail.ai | Patch reviews, dependency notices |
+| qa-tester | lr-qa@atomicmail.ai | Test summaries, regression alerts |
+| devops-automator | lr-devops@atomicmail.ai | Deploy confirmations, incident updates |
+| cyber-guardian | lr-cyber@atomicmail.ai | Vulnerability advisories, audit mail |
+| cfo-ledger | lr-cfo@atomicmail.ai | Invoices, budget approvals, spend reports |
+| compliance-legal | lr-compliance@atomicmail.ai | Regulatory notices, contract routing |
+| synthetic-hr | lr-hr@atomicmail.ai | Onboarding, role assignments |
+| knowledge-steward | lr-mnemosyne@atomicmail.ai | Source verification, digest delivery |
 
 Every agent's `tools` array in `src/lib/workforce/definitions.ts` includes `atomic_mail`, binding the capability into the workforce contract.
 
@@ -111,7 +111,7 @@ The user requirement is explicit: each agent's email capability must be fully in
 2. **Credential isolation.** Each agent's API key lives in its own directory (`.atomicmail-agents/<slug>/`, mode 0600, gitignored). There is no shared credential file, no shared token, no shared client instance — `getClient(slug)` caches one `AtomicMailClient` per agent.
 3. **Token independence.** Session and capability JWTs are minted per account and cached per agent; a burst of activity from one agent cannot invalidate, exhaust, or queue behind another agent's tokens.
 
-Verified live 2026-12-24: the end-to-end mail loop test (`scripts/atomicmail-mail-loop-test.ts`) sent a message from `leadreach-prometheus@atomicmail.ai` to `leadreach-kronos@atomicmail.ai` and it was delivered and readable in 2 seconds.
+Verified live 2026-12-24: the end-to-end mail loop test (`scripts/atomicmail-mail-loop-test.ts`) sent a message from `lr-prometheus@atomicmail.ai` to `lr-kronos@atomicmail.ai` and it was delivered and readable in 2 seconds.
 
 ## Platform API Reference
 
@@ -183,7 +183,7 @@ Agents developing the platform can mount the vendored MCP server (`vendor/atomic
 
 ## Latest Developments (December 2026)
 
-- **(December 2026)** The `knowledge-steward` agent (Mnemosyne) was added to the registry, utilizing `leadreach-mnemosyne@atomicmail.ai` for source verification and digest delivery.
+- **(December 2026)** The `knowledge-steward` agent (Mnemosyne) was added to the registry, utilizing `lr-mnemosyne@atomicmail.ai` for source verification and digest delivery.
 - **(December 2026)** The PoW difficulty was adjusted to 10 bits to balance anti-abuse measures with agent startup latency.
 - **(December 2026)** A new "Bulk Provision" endpoint was added to the Platform API to handle fleet-wide agent onboarding.
 - **(December 2026)** The vendored snapshot was updated to include the `Hermes` integration for enhanced email parsing and threading.
@@ -206,3 +206,18 @@ From a security perspective, the PoW model provides a "zero-knowledge" barrier. 
 - Custom domains guide: `vendor/atomic-mail-agentic/docs/custom-domains.md`
 - PoW reference vectors: `vendor/atomic-mail-agentic/shared/fixtures/pow_vectors.json`
 - Live verification 2026-12-24: 15/15 mailboxes provisioned; cross-agent delivery test passed (send → deliver → read → mark-seen in 2 s)
+---
+
+## Provenance note (2026-12-26): address re-issue
+
+The original 2026-12-24 provisioning used the `leadreach-<name>@atomicmail.ai`
+username family (15/15 accounts registered and verified live). Those accounts
+still exist on the Atomic Mail service, but their per-agent API keys were held
+only in the sandbox credential store (`.atomicmail-agents/`, gitignored,
+mode 0600) which was lost when the dev environment was rebuilt. Atomic Mail
+signup returns `409 Username is already taken` for that family and login
+requires the lost key, so all 15 inboxes were re-issued under the current
+`lr-<name>@atomicmail.ai` family and re-verified end-to-end (cross-agent
+delivery in 3 seconds, 15/15 autonomous routines sending real operational
+mail). Every agent retains its OWN account, OWN API key and OWN independent
+rate-limit bucket — unchanged.
