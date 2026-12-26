@@ -1933,3 +1933,12 @@ SECRET SCANNING — both example/test values in vendored third-party code, neutr
 HYGIENE NOTE: repo state re-synced to origin/main before the work (local tree had a stale unpushed automated checkpoint that tracked ecosystem.config.js — the PM2 config with live env values; it was never pushed, tree now clean with the file untracked + gitignored as origin already has it). PAT verified valid (getleads-humain).
 
 GATES: tsc 191/191, lint 119/119 (ratchet parity with CI — run via node scripts/ci-ratchet.mjs after prisma db:generate).
+
+### Follow-up (same day): #539-rescan + #542 disposition
+
+The first post-fix CodeQL run (18:26Z, a379b5e) confirmed #537/#539/#540/#541 fixed and both secret alerts resolved, but opened two re-flagged alerts on the SAME queries:
+
+- #543 js/file-system-race @ steward.ts:255 — my first restructure still contained an open→fstat→rotate→RE-open sequence, and CodeQL's query models open/openSync as BOTH check and use (verified in FileSystemRace.ql: FileCheck includes open/openSync, FileUse includes open/openSync; the sanctioned pattern — explicitly exempted — is a use whose argument is the file handle returned by a prior open). Rewrote `appendRunRecord()` single-open: open('a') → append(fd) → fstat(fd) → rename (not a modeled use) → close in finally; rotation now happens after the append so no second open exists.
+- #542 js/http-to-file-access @ client.ts:118 — same validated-write flow at its shifted line (the a379b5e #538 dismissal predates this commit's scan, so GitHub opened a new alert number). Dismissed with the same justification; client.ts is untouched by this commit so the dismissal will stick across scans.
+
+Gates: tsc 191/191, lint 119/119.

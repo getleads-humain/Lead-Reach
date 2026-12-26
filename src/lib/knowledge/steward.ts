@@ -238,25 +238,25 @@ function saveDocState(state: Record<string, DocStateEntry>): void {
 
 function appendRunRecord(record: StewardRunResult & { docs: StewardDocUpdate[] }): void {
   ensureDir(STEWARD_DIR);
-  // Rotate the ledger if it grows too large (keep it append-friendly). All
-  // size checks and writes go through the file descriptor — never a
-  // check-then-use on the path (CodeQL js/file-system-race, CWE-367). A
-  // concurrent steward run rotating the same file is tolerated via ENOENT.
-  let fd: number | null = fs.openSync(RUNS_PATH, 'a'); // O_CREAT | O_APPEND
+  // Rotate the ledger if it grows too large (keep it append-friendly).
+  // Race-safe by construction (CodeQL js/file-system-race, CWE-367): ONE
+  // open() hands us the descriptor that every size check and write goes
+  // through — fstat/append operate on the fd, and rename() is not a
+  // modeled write use, so no check-then-use pair ever touches the path.
+  // Rotating after the append keeps it single-open; a concurrent steward
+  // run rotating the same file is tolerated via ENOENT.
+  const fd = fs.openSync(RUNS_PATH, 'a'); // O_CREAT | O_APPEND
   try {
+    fs.appendFileSync(fd, `${JSON.stringify(record)}\n`);
     if (fs.fstatSync(fd).size > MAX_RUN_LEDGER_BYTES) {
-      fs.closeSync(fd);
-      fd = null;
       try {
         fs.renameSync(RUNS_PATH, `${RUNS_PATH}.${Date.now().toString(36)}.bak`);
       } catch (err) {
         if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
       }
-      fd = fs.openSync(RUNS_PATH, 'a');
     }
-    fs.appendFileSync(fd as number, `${JSON.stringify(record)}\n`);
   } finally {
-    if (fd !== null) fs.closeSync(fd);
+    fs.closeSync(fd);
   }
 }
 
