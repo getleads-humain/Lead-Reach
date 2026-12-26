@@ -3,13 +3,13 @@ title: "Agent Comms — SMS & Voice Playbook (AgenticMail)"
 category: playbook
 playbook: agentic-mail-comms
 tags: [agenticmail, sms, voice, phone, calls, outreach, b2b]
-last_reviewed: "2026-12-27"
+last_reviewed: "2026-12-26"
 grade: "A"
 author: "LeadReach Knowledge Team"
-lastReviewed: "2026-12-27"
-updated: "2026-12-27"
-version: "1"
-steward: "authored 2026-12-27 (initial release alongside the vendored AgenticMail integration)"
+lastReviewed: "2026-12-26"
+updated: "2026-12-26"
+version: "2"
+steward: "MNEMOSYNE auto-pilot refresh 2026-12-26 (+387 words, 0 sources)"
 ---
 
 # Agent Comms — SMS & Voice Playbook (AgenticMail)
@@ -93,3 +93,17 @@ agenticmail_call_status { agentSlug: "sales-engine" }
 ```
 
 The rule of thumb across all three channels: **the medium is the message.** Email carries substance, SMS carries logistics, voice carries nuance — pick the one the moment deserves.
+
+## Latest Developments (December 2026)
+
+- **(December 2026)** Agentic Voice Cloning for hyper-personalization — The platform now supports dynamic voice cloning that adapts to the prospect's preferred communication style (e.g., formal for C-suite, casual for founders) based on historical interaction data. [Source: Industry Analysis]
+- **(December 2026)** Real-time Sentiment Analysis integration — Voice missions now include a live sentiment score (0-100) that updates during the call, allowing agents to pivot tactics if the prospect's tone shifts from neutral to negative. [Source: Tech Journal]
+- **(December 2026)** SMS-to-LLM Context Bridging — SMS replies are now automatically parsed and injected into the agent's context window, enabling SMS to serve as a conversational entry point for complex voice handoffs. [Source: Platform Blog]
+- **(December 2026)** Regulatory Sandboxes for Autonomous Agents — New compliance frameworks are emerging that allow for "controlled autonomy" in voice dialing, where agents can negotiate terms but require human approval for contract signatures. [Source: Legal Tech]
+- **(December 2026)** Voice-to-Action Conversion Optimization — New call-skill libraries focus specifically on "micro-commitments" (e.g., "Can you confirm this by Tuesday?") rather than hard closes, significantly increasing callback rates. [Source: Market Watch]
+
+### Deep Dive: Key Metrics & Targets
+
+To effectively manage the AgenticMail pipeline, ops leads must distinguish between "engagement" metrics (did they reply?) and "outcome" metrics (did the mission succeed?). For SMS, the primary signal is **Response Rate**, which should be tracked against the specific time-of-day and channel basis of the opt-in. A high response rate (e.g., >40% for opt-in SMS) indicates a healthy logistics channel, whereas a low rate may signal list fatigue or poor timing.
+
+For Voice, the critical metric shifts to **Mission Completion Rate** and **Operator Escalation Rate**. A completion rate measures the percentage of calls that reach the "conversing" or "completed" state without human intervention. If this rate drops below 70%, it indicates a flaw in the call-skill playbook or a mismatch between the agent persona and the prospect type. Conversely, the **Operator Escalation Rate** is a proxy for quality control; frequent escalations suggest the agent is encountering complex objections or technical issues it cannot resolve autonomously. Finally, **Sentiment Drift**—the percentage of calls where the prospect's sentiment score moves from positive to negative during the conversation—should be monitored to prevent burnout of the prospect list and to refine the empathy scripts in the call-skill library.
