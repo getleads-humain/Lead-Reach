@@ -2,7 +2,7 @@
  * Atomic Mail — Agent Mailbox Registry
  * =====================================
  * Maps every Lead-Reach workforce agent to its OWN dedicated Atomic Mail
- * account (username → `lrx-<name>@atomicmail.ai`).
+ * account (username → `lrx2-<name>@atomicmail.ai`).
  *
  * DESIGN GUARANTEE — independent rate limits:
  * Each agent registers a SEPARATE Atomic Mail account with its OWN API key
@@ -15,18 +15,23 @@
  * between any two agents — an agent's email capability is never throttled
  * by, or dependent on, another agent's usage.
  *
- * PROVENANCE (updated 2026-12-26): the 2026-12-24 provisioning used the
- * `leadreach-<name>` username family; a dev-environment rebuild lost the
- * gitignored credential store (Atomic Mail logins require the saved
- * apiKey, and re-signup 409s — usernames are permanently taken), so a
- * second `lr-<name>` family was re-issued that same day. A further rebuild
- * lost that store too. This third `lrx-<name>` family is re-issued WITH the
- * encrypted database backup (src/lib/atomicmail/backup.ts → AtomicMailBackup
- * table): credentials are mirrored to the durable Supabase-backed database
- * on every provision and transparently restored on any future rebuild, so
- * no fourth family should ever be needed. Earlier families still exist on
- * the Atomic Mail service but are unreachable (keys lost) — mapping history
- * in docs/atomic-mail-integration.md.
+ * PROVENANCE (updated 2026-12-27): username-family history —
+ *   1. `leadreach-<name>` (2026-12-24) — orphaned when a dev-environment
+ *      rebuild wiped the gitignored credential store (Atomic Mail logins
+ *      REQUIRE the saved apiKey; re-signup 409s — usernames are permanently
+ *      taken).
+ *   2. `lr-<name>` (2026-12-24) — orphaned the same way.
+ *   3. `lrx-<name>` (2026-12-26) — provisioned WITH the encrypted database
+ *      backup (backup.ts → AtomicMailBackup table), but a later environment
+ *      rebuild RESET the local database together with the credential
+ *      store, taking the tier-2 backup down with it.
+ *   4. `lrx2-<name>` (2026-12-27) — this family, provisioned with a
+ *      THREE-TIER backup ladder: local credential file → AtomicMailBackup
+ *      table → encrypted Supabase Storage mirror (HTTPS 443, survives any
+ *      local reset). loadCredentials() walks the ladder transparently, so
+ *      no fifth family should ever be needed. Earlier families still exist
+ *      on the Atomic Mail service but are unreachable (keys lost) — full
+ *      mapping history in docs/atomic-mail-integration.md.
  */
 
 export interface AgentMailboxSpec {
@@ -40,8 +45,11 @@ export interface AgentMailboxSpec {
   purpose: string;
 }
 
+/** Username family — generation 4 (see file-header PROVENANCE). */
+const USERNAME_FAMILY = 'lrx2';
+
 function mailbox(slug: string, name: string, purpose: string): AgentMailboxSpec {
-  const username = `lrx-${name}`;
+  const username = `${USERNAME_FAMILY}-${name}`;
   return {
     slug,
     username,
