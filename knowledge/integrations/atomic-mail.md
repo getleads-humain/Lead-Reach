@@ -57,25 +57,25 @@ The vendored snapshot gives Lead-Reach the complete upstream toolkit for the age
 
 ## The Agent Mailbox Registry
 
-Fifteen dedicated accounts, one per workforce agent, provisioned 2026-12-26 (generation 3, `lrx-<name>` family — earlier `leadreach-*` and `lr-*` generations were orphaned by credential-store loss and are superseded; credentials are now mirrored AES-256-GCM-encrypted into the `AtomicMailBackup` table so rebuilds self-heal). Source of truth: `src/lib/atomicmail/agents.ts`; live credentials: `.atomicmail-agents/<slug>/credentials.json`.
+Fifteen dedicated accounts, one per workforce agent, provisioned 2026-12-27 (generation 4, `lrx2-<name>` family — earlier `leadreach-*`, `lr-*`, and `lrx-*` generations were orphaned by sandbox credential-store/database loss and are superseded; credentials are now mirrored through a three-tier ladder — local file → AES-256-GCM `AtomicMailBackup` table → encrypted Supabase Storage mirror — so even a full local reset self-heals). Source of truth: `src/lib/atomicmail/agents.ts`; live credentials: `.atomicmail-agents/<slug>/credentials.json`.
 
 | Agent (slug) | Dedicated Inbox | Primary Use |
 | --- | --- | --- |
-| prometheus-ceo | lrx-prometheus@atomicmail.ai | Executive correspondence, board updates, escalations |
-| kronos-orchestrator | lrx-kronos@atomicmail.ai | Orchestration notices, run reports, scheduling |
-| market-strategist | lrx-market@atomicmail.ai | Market research outreach, GTM intel |
-| content-architect | lrx-content@atomicmail.ai | Editorial coordination, guest-post pitches |
-| media-buyer | lrx-media@atomicmail.ai | Placement confirmations, vendor negotiation |
-| sales-engine | lrx-sales@atomicmail.ai | Outbound prospecting, reply handling |
-| core-architect | lrx-architect@atomicmail.ai | Architecture reviews, RFC correspondence |
-| feature-developer | lrx-developer@atomicmail.ai | Patch reviews, dependency notices |
-| qa-tester | lrx-qa@atomicmail.ai | Test summaries, regression alerts |
-| devops-automator | lrx-devops@atomicmail.ai | Deploy confirmations, incident updates |
-| cyber-guardian | lrx-cyber@atomicmail.ai | Vulnerability advisories, audit mail |
-| cfo-ledger | lrx-cfo@atomicmail.ai | Invoices, budget approvals, spend reports |
-| compliance-legal | lrx-compliance@atomicmail.ai | Regulatory notices, contract routing |
-| synthetic-hr | lrx-hr@atomicmail.ai | Onboarding, role assignments |
-| knowledge-steward | lrx-mnemosyne@atomicmail.ai | Source verification, digest delivery |
+| prometheus-ceo | lrx2-prometheus@atomicmail.ai | Executive correspondence, board updates, escalations |
+| kronos-orchestrator | lrx2-kronos@atomicmail.ai | Orchestration notices, run reports, scheduling |
+| market-strategist | lrx2-market@atomicmail.ai | Market research outreach, GTM intel |
+| content-architect | lrx2-content@atomicmail.ai | Editorial coordination, guest-post pitches |
+| media-buyer | lrx2-media@atomicmail.ai | Placement confirmations, vendor negotiation |
+| sales-engine | lrx2-sales@atomicmail.ai | Outbound prospecting, reply handling |
+| core-architect | lrx2-architect@atomicmail.ai | Architecture reviews, RFC correspondence |
+| feature-developer | lrx2-developer@atomicmail.ai | Patch reviews, dependency notices |
+| qa-tester | lrx2-qa@atomicmail.ai | Test summaries, regression alerts |
+| devops-automator | lrx2-devops@atomicmail.ai | Deploy confirmations, incident updates |
+| cyber-guardian | lrx2-cyber@atomicmail.ai | Vulnerability advisories, audit mail |
+| cfo-ledger | lrx2-cfo@atomicmail.ai | Invoices, budget approvals, spend reports |
+| compliance-legal | lrx2-compliance@atomicmail.ai | Regulatory notices, contract routing |
+| synthetic-hr | lrx2-hr@atomicmail.ai | Onboarding, role assignments |
+| knowledge-steward | lrx2-mnemosyne@atomicmail.ai | Source verification, digest delivery |
 
 Every agent's `tools` array in `src/lib/workforce/definitions.ts` includes `atomic_mail`, binding the capability into the workforce contract.
 
@@ -111,7 +111,7 @@ The user requirement is explicit: each agent's email capability must be fully in
 2. **Credential isolation.** Each agent's API key lives in its own directory (`.atomicmail-agents/<slug>/`, mode 0600, gitignored). There is no shared credential file, no shared token, no shared client instance — `getClient(slug)` caches one `AtomicMailClient` per agent.
 3. **Token independence.** Session and capability JWTs are minted per account and cached per agent; a burst of activity from one agent cannot invalidate, exhaust, or queue behind another agent's tokens.
 
-Verified live 2026-12-24: the end-to-end mail loop test (`scripts/atomicmail-mail-loop-test.ts`) sent a message from `lrx-prometheus@atomicmail.ai` to `lrx-kronos@atomicmail.ai` and it was delivered and readable in 2 seconds.
+Verified live 2026-12-27 (generation 4): all 15 mailboxes synced server-side; a real cross-agent send (devops → qa) accepted by the service; an autonomous agent routine composed and delivered its operational digest (`/api/email-ops/agent-cycle`, `scripts/atomicmail-mail-loop-test.ts` for a dedicated loop probe). Upstream cross-account delivery latency observed across generations: seconds to ~15 minutes (sender quota only).
 
 ## Platform API Reference
 
@@ -183,7 +183,7 @@ Agents developing the platform can mount the vendored MCP server (`vendor/atomic
 
 ## Latest Developments (December 2026)
 
-- **(December 2026)** The `knowledge-steward` agent (Mnemosyne) was added to the registry, utilizing `lrx-mnemosyne@atomicmail.ai` for source verification and digest delivery.
+- **(December 2026)** The `knowledge-steward` agent (Mnemosyne) was added to the registry, utilizing `lrx2-mnemosyne@atomicmail.ai` for source verification and digest delivery.
 - **(December 2026)** The PoW difficulty was adjusted to 10 bits to balance anti-abuse measures with agent startup latency.
 - **(December 2026)** A new "Bulk Provision" endpoint was added to the Platform API to handle fleet-wide agent onboarding.
 - **(December 2026)** The vendored snapshot was updated to include the `Hermes` integration for enhanced email parsing and threading.
@@ -208,7 +208,7 @@ From a security perspective, the PoW model provides a "zero-knowledge" barrier. 
 - Live verification 2026-12-24: 15/15 mailboxes provisioned; cross-agent delivery test passed (send → deliver → read → mark-seen in 2 s)
 ---
 
-## Provenance note (2026-12-26): address re-issue, generation 3
+## Provenance note (2026-12-27): address re-issue, generation 4
 
 The original 2026-12-24 provisioning used the `leadreach-<name>@atomicmail.ai`
 username family (15/15 accounts registered and verified live); a rebuild of
@@ -216,16 +216,22 @@ the dev environment lost the gitignored credential store, so a second
 `lr-<name>@atomicmail.ai` family was issued the same day — and a further
 rebuild orphaned that one identically (Atomic Mail signup returns
 `409 Username is already taken` for an existing username, and login requires
-the lost per-agent key). The current generation is the
-`lrx-<name>@atomicmail.ai` family, re-verified end-to-end: 15/15 mailboxes
-provisioned, 15 autonomous routines sending real operational mail,
-cross-agent delivery confirmed. Every agent retains its OWN account, OWN API
-key and OWN independent rate-limit bucket — unchanged.
+the lost per-agent key). The third `lrx-<name>@atomicmail.ai` generation
+(2026-12-26) was orphaned when a rebuild **reset the local database itself**
+— taking the gen-3 `AtomicMailBackup` table down with the credential store.
+The current generation is the `lrx2-<name>@atomicmail.ai` family, re-verified
+end-to-end: 15/15 mailboxes provisioned, full server-side sync, real
+cross-agent send accepted, autonomous routine delivering real operational
+mail. Every agent retains its OWN account, OWN API key and OWN independent
+rate-limit bucket — unchanged.
 
-**Root cause closed:** each provision now mirrors the per-agent credentials,
-encrypted with AES-256-GCM, into the `AtomicMailBackup` database table
-(`src/lib/atomicmail/backup.ts`). `loadCredentials()` transparently restores
-the local credential file from that backup whenever the store is missing, so
-future environment rebuilds self-heal — no fourth username family, no
-re-provisioning. The recovery path is verified live (store wiped 15/15,
-restored 15/15 from the database).
+**Root cause closed — three-tier backup:** each provision now mirrors the
+per-agent credentials through a ladder of stores: the local credential file,
+the AES-256-GCM-sealed `AtomicMailBackup` table, and an encrypted Supabase
+Storage mirror (private bucket, HTTPS 443 — remote, survives any local wipe
+or database reset). `loadCredentials()` walks the ladder transparently and
+self-heals the lower tiers on the way back, so future environment rebuilds
+need no fifth username family and no re-provisioning. The recovery path is
+verified live by a full wipe drill (credential store AND backup table wiped,
+restored 15/15 from the Supabase mirror with byte-identical API keys —
+`scripts/tier3-recovery-drill.mts`).

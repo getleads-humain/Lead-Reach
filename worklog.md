@@ -1877,3 +1877,39 @@ CONSUMER-FACING DOCS REFRESH:
 - knowledge/integrations/atomic-mail.md: registry table + provenance note moved to the lrx-* family with the root-cause-closed paragraph.
 
 GATES: tsc 191/191 and lint 119/119 ratchets untouched; .env secrets never printed or committed (values live only in the gitignored .env); backup table is ciphertext-only with sha256 checksums.
+
+## 2026-12-27 — Push-unlock (new PAT) + live re-verification + gen-4 mailbox re-issue + tier-3 backup + security hygiene
+
+CONTEXT: user supplied a fresh GITHUB_TOKEN_PAT, unblocking the push backlog (the earlier token had been revoked with 65+ commits stranded; by now 159 local commits were pending) and asked (previous instruction) to verify every corner of the platform and keep GitHub docs current.
+
+WHAT WAS DONE:
+
+PUSH & GITHUB STATE:
+- 162 commits pushed (29ac671..266d28c) including the uncommitted WIP from 12-26 (platform sweep + credential-backup system + docs refresh — verified green before committing: tsc 191/191, lint 119/119).
+- Dependabot alert #427 (papaparse <5.7.1, GHSA-2m3w-6mh6-8j3w quadratic-time CSV parse DoS) found open on the default branch after the push → upgraded papaparse 5.5.3 → 5.7.2 (package.json + lockfile), pushed; alert state now "fixed" (2026-12-26T16:28:40Z). CI green on 266d28c (38b5cd2 run completed green as well).
+
+ROOT-CAUSE DISCOVERY (why email ops was down again):
+- The sandbox had been rebuilt a THIRD time at 16:22-16:31 on 12-26: .env stripped of IFM/ATOMICMAIL/EMAIL_CONSOLE secrets, .atomicmail-agents/ wiped, and — critically — db/custom.db RESET to the bootstrap state (the gen-3 AtomicMailBackup table + all email-ops verification history lost). The tier-2 DB backup died with the DB itself: the "durable Supabase-backed database" premise was wrong — Prisma runs on LOCAL SQLite; the Supabase Postgres (DIRECT_URL) holds none of the platform tables; outbound port 5432 is blocked in this sandbox (ENETUNREACH, IPv4-forced too).
+- Consequence: all 15 gen-3 lrx-* apiKeys unrecoverable (no password login on Atomic Mail; re-signup 409s). Mailboxes exist upstream but unreachable.
+
+EMAIL OPS RESTORED (generation 4, lrx2-*):
+- agents.ts re-issued to the lrx2-<name> family with full 4-generation provenance header.
+- NEW tier-3 backup: src/lib/atomicmail/backup.ts now mirrors every sealed credential blob to a PRIVATE Supabase Storage bucket over HTTPS 443 (bucket atomicmail-credential-backup, ciphertext+checksum only) — the one store class that survives ANY local wipe (port-443 reachable, unlike 5432). loadCredentials() walks tier1 file → tier2 DB → tier3 storage, self-healing lower tiers on the way back. Tier-2 DB ops made non-fatal (missing table no longer blocks the tier-3 write).
+- prisma db push re-created the AtomicMailBackup table locally.
+- Provisioned 15/15 lrx2-* across budget-aware runs (batch 300s + --only runs; one transient PoW challenge-expiry on media-buyer, resolved on retry). All three tiers verified: 15 credential files, 15 DB rows, 15 Supabase storage objects.
+- RECOVERY DRILL PASS (scripts/tier3-recovery-drill.mts): wiped BOTH local stores for qa-tester → loadCredentials() restored from Supabase Storage with byte-identical apiKey, self-healed tier 2 + tier 1.
+
+LIVE PLATFORM RE-VERIFICATION (fresh standalone build, :3000):
+- Fresh `next build` (the old server PID from 16:23 was still holding :3000 with the stale build — killed it).
+- Email Ops: founder gate 307→login; wrong-password 401; login 200; console 200; overview 200 (15/15 mailboxes); server-side full sync 15/15 OK; real cross-agent send probe (devops→qa) accepted with emailId; sales-engine autonomous agent-cycle composed+sent live digest in 1.3 s.
+- Knowledge Base: /knowledge 200; stats 297 docs/4018 chunks; search green; gap-report 0 gaps (all 4 previously-named gap subcategories — AI/ML, EU & GDPR, Pipeline Mgmt, Revenue Ops — now exist). Steward state row had been zeroed by the DB reset AGAIN → rebuilt from the surviving file ledger via scripts/steward-rebuild-state.ts (67 runs, 12 h cadence, 352 docs improved, nextRunAt scheduled).
+- Broad sweep: 75 routes — 21×200, 48×307 (auth by design), 3×400, 2×405, 1×401, ZERO 5xx. Landing page shows the Email Ops buttons (3 hrefs); /app /portal /ai-hub 307 by design.
+- LLM layer: IFM K2-Horizon (api.ifm.ai) responding (552 ms probe) after .env secret restore.
+- CI ratchets: tsc 191/191, eslint 119/119.
+
+DOCS & SECURITY:
+- .env restored with IFM_*, EMAIL_CONSOLE_* (gitignored, per design).
+- docs/atomic-mail-integration.md: generation 4 section + 3-tier backup table + verified-status paragraph; knowledge/integrations/atomic-mail.md: registry now lrx2-* + gen-4 provenance note; docs/wiki/Workforce-and-OpsLoop.md: lrx2-* + 3-tier ladder; README.md security bullet updated; .env.example documents the 3-tier ladder.
+- SECURITY FIX: ecosystem.config.js was TRACKED IN GIT with live Supabase DB password + service-role key + Zhipu key (its own example header says it should be gitignored). Untracked it (git rm --cached) + .gitignore entry; file stays on disk for local PM2. NOTE: values remain in git history → rotation recommended (no history rewrite attempted: force-push risk to CI/dependabot branches outweighs benefit while the repo is private).
+
+GATES: tsc 191/191 + lint 119/119 hold; no secrets printed or committed (credentials file gitignored; .env gitignored); papaparse bump is the only dependency change.

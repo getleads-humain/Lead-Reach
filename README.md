@@ -658,7 +658,7 @@ All data flows through RESTful API routes under `/api/`, supporting CRUD operati
 
 - **Data Storage**: Campaign and lead data stored locally in SQLite — no external database dependency for core data; user accounts and auth handled by Supabase
 - **API Keys**: Platform API keys are managed server-side and never exposed to the client
-- **Agentic Email Credentials**: Each agent's Atomic Mail key lives in a gitignored, 0600-mode credential store, mirrored only as an AES-256-GCM-encrypted row in the database; the Email Ops Console uses scrypt-hashed founder credentials with opaque HttpOnly session cookies, server-side revocation, and brute-force lockout
+- **Agentic Email Credentials**: Each agent's Atomic Mail key lives in a gitignored, 0600-mode credential store, mirrored through a three-tier backup ladder — AES-256-GCM-encrypted `AtomicMailBackup` database row plus an encrypted Supabase Storage mirror (remote, survives even a full local reset); the Email Ops Console uses scrypt-hashed founder credentials with opaque HttpOnly session cookies, server-side revocation, and brute-force lockout
 - **No Direct Channel Credentials**: LinkedIn and Twitter access uses smart fallback pipelines via public APIs and search engines — no user credentials are stored
 - **LLM Processing**: All AI processing happens through the server-side LLM funnel (IFM K2-Horizon primary, GLM fallbacks) — no keys ever reach the browser
 - **Draft-First Outreach**: All outreach messages are generated as drafts requiring human review before sending
