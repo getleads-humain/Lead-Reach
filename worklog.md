@@ -1961,3 +1961,11 @@ Gates: tsc 191/191, lint 119/119.
 Gates: tsc 191/191 (fresh full run, zero new errors), lint 119/119, prod build exit 0 (comms-ops route live).
 
 **Push note:** GitHub push protection blocked the first push — the upstream test file `packages/core/src/__tests__/outbound-guard.test.ts` and README carry 16+1 inert secret-shaped *test fixtures* (fake Stripe/OpenAI/Anthropic keys, AWS IDs, GitHub tokens, PEM headers) that the detector still pattern-matches. All neutralized to `[REDACTED-test-fixture]` placeholders (documented in vendor/agenticmail/PROVENANCE.md as the only deviation from upstream byte-fidelity); the never-pushed intermediate commits were then collapsed into one clean commit on origin/main.
+
+## 2026-12-29 — CodeQL #544 js/file-access-to-http (agenticmail/client.ts:126): hardened + dismissed with justification
+
+- Flow: vendored call-skill playbooks (vendor/agenticmail/packages/core/src/skills/built-in/*.json) are read from disk by getCallSkill() and folded by applyCallSkillToTask() into the voice-mission task brief, which leaves the process in the POST /calls/start body — exactly what js/file-access-to-http flags (file-sourced data in an outbound request). Upstream /calls/start accepts only a task string (no skillId passthrough), so the fold cannot move server-side; same QL family as #538/#542 — no concrete sanitizer hook, code changes alone cannot clear the taint.
+- Fix = genuine hardening (repo precedent #538): new NON_PRINTABLE validation barrier in skills.ts — control chars (NUL–US minus \t), DEL, zero-width chars, and Bidi overrides (Trojan-Source shaping) stripped at parse time in both text() and stringList(); per-item 600-char cap on list fields; existing per-field caps + 8 000-char total brief bound retained; skill ids remain traversal-guarded (^[a-z0-9][a-z0-9-]{0,120}$). Threat model documented in the skills.ts header.
+- Alert #544 dismissed via API as false positive with that justification: the files are vendored, code-controlled read-only assets shipped in this repo; the egress destination is our own self-hosted AgenticMail server (AGENTICMAIL_API_URL), not a third party. client.ts:126 untouched, so the dismissal sticks across scans.
+
+Gates: tsc 191/191, lint 119/119 (ratchet parity).

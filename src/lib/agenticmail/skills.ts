@@ -14,6 +14,16 @@
  * Reading is cached by directory mtime and degrades to an empty list when
  * the vendor snapshot is absent — the platform never crashes because a
  * skill file is missing.
+ *
+ * Threat model (CodeQL js/file-access-to-http hardening, alert #544):
+ * playbook text read from disk is folded by applyCallSkillToTask into a
+ * voice mission's task brief, which leaves the process in the POST
+ * /calls/start body. The files are vendored, code-controlled assets in
+ * this repo (read-only at runtime); skill ids are traversal-guarded and
+ * every field passes the NON_PRINTABLE validation barrier below (control,
+ * zero-width and Bidi-override characters stripped at parse time) plus a
+ * hard length cap. The egress destination is our own self-hosted
+ * AgenticMail server (AGENTICMAIL_API_URL) — see client.ts.
  */
 
 import { existsSync } from 'node:fs';
@@ -87,13 +97,25 @@ interface SkillFileShape {
   principles?: unknown;
 }
 
+/**
+ * Validation barrier between on-disk skill files and every downstream
+ * use (console rendering, agent tools, and the outbound task brief).
+ * Playbook text must be printable, bounded prose: control characters
+ * (incl. NUL/CR/ESC), zero-width chars, and Bidi overrides (Trojan-Source
+ * shaping) are stripped before any value leaves the parser.
+ */
+const NON_PRINTABLE = /[\u0000-\u0008\u000B-\u001F\u007F\u200B-\u200F\u2028\u2029\u202A-\u202E\uFEFF]/g;
+
 function stringList(value: unknown, cap: number): string[] {
   if (!Array.isArray(value)) return [];
-  return value.filter((item): item is string => typeof item === 'string').slice(0, cap);
+  return value
+    .filter((item): item is string => typeof item === 'string')
+    .map((item) => item.replace(NON_PRINTABLE, ' ').slice(0, 600))
+    .slice(0, cap);
 }
 
 function text(value: unknown, cap: number): string {
-  return typeof value === 'string' ? value.slice(0, cap) : '';
+  return typeof value === 'string' ? value.replace(NON_PRINTABLE, ' ').slice(0, cap) : '';
 }
 
 let cache: { dir: string; mtimeMs: number; skills: CallSkillSummary[] } | null = null;
