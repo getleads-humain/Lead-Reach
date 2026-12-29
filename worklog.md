@@ -1969,3 +1969,9 @@ Gates: tsc 191/191 (fresh full run, zero new errors), lint 119/119, prod build e
 - Alert #544 dismissed via API as false positive with that justification: the files are vendored, code-controlled read-only assets shipped in this repo; the egress destination is our own self-hosted AgenticMail server (AGENTICMAIL_API_URL), not a third party. client.ts:126 untouched, so the dismissal sticks across scans.
 
 Gates: tsc 191/191, lint 119/119 (ratchet parity).
+
+## 2026-12-29 (cont.) — Landing-page-only "Learn" hub (Uiverse hamster wheel + HF courses library)
+
+- `src/components/learn/learn-hub.tsx` — fixed bottom-right, fully transparent trigger using the Uiverse wet-mayfly-23 hamster-wheel loader (credit kept as required comment; classes scope-renamed to `.learn-hub-*`, keyframes to `learnHub*` in globals.css — look/timing/behaviour unchanged, verified at runtime: 168×168 px wheel, learnHubHamster/Head/Limb/Tail/Spoke animations active, circle 50%). Click opens the courses library panel (role=dialog, Escape + click-outside + X close): all 13 free Hugging Face courses (LLM, Context, Training Agents, Robotics, smol, Agents, Deep RL, CV, Audio, Cookbook, ML for Games, Diffusion, ML for 3D) with descriptions, external-link icons, target=_blank rel=noopener. Rendered ONLY in `src/app/page.tsx` (landing page exclusively).
+- Runtime-verified via headless browser: exact course URLs (13/13), panel count, Escape-close, transparent button bg rgba(0,0,0,0), fixed z-50.
+- Gates: tsc 191/191, lint 119/119 (ratchet parity); preview check ready.

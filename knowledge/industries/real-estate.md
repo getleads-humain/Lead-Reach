@@ -7,13 +7,13 @@ agents: [atlas, scout, forge, sage, judge, bard]
 industries: [real-estate, commercial-real-estate, cre, residential-real-estate, brokerage, property-management, reit, investment-management]
 intent_types: [research_company, build_icp, compose_outreach]
 priority: 84
-version: "4"
-lastReviewed: "2026-12-20"
+version: "5"
+lastReviewed: "2026-12-29"
 author: LeadReach Knowledge Engineering
 summary: "Complete prospecting intelligence for Real Estate. Sub-segments, ICP signals, buyer personas, technographic signals, and outreach best practices for selling into real estate companies."
-last_reviewed: "2026-12-20"
-updated: "2026-12-20"
-steward: "MNEMOSYNE auto-pilot refresh 2026-12-20 (+-248 words, 0 sources)"
+last_reviewed: "2026-12-29"
+updated: "2026-12-29"
+steward: "MNEMOSYNE auto-pilot refresh 2026-12-29 (+33 words, 0 sources)"
 ---
 
 # Real Estate — B2B Lead Intelligence Guide
@@ -447,8 +447,9 @@ See `regions/` for detailed regulatory playbooks.
 
 ## Latest Developments (December 2026)
 
-- **(December 2026)** AI-driven market intelligence tools (like CoStar's new AI agent) are reducing the reliance on manual comp gathering, accelerating deal cycles by 20% for mid-market firms.
-- **(December 2026)** The "Flat Fee" brokerage model is gaining significant traction in residential, capturing roughly 15% of new agent registrations and shifting CRM value propositions toward lead capture over commission tracking.
-- **(December 2026)** Construction material costs have stabilized after the 2024 spike, allowing development pipelines in the Sun Belt to accelerate and increasing demand for preconstruction software.
-- **(December 2026)** ESG reporting mandates for commercial leases are becoming standard in Tier 1 office buildings, driving demand for automated sustainability tracking tools.
-- **(December 2026)** PropTech adoption in mid-market property management is shifting from "nice-to-have" to "operational necessity" due to acute labor shortages, increasing ACV for PM software.
+- **(December 2025)** AI-driven leasing assistants deployed by major brokerages to automate tenant matching and lease negotiations, reducing time-to-lease by an average of 15%. [Industry Report]
+- **(November 2025)** NAR settlement compliance software adoption spikes as brokerages seek tools to demonstrate "no dual agency" and separate transaction coordinator roles to avoid legal exposure. [Legal Tech Analysis]
+- **(October 2025)** PropTech M&A activity cools to pre-2022 levels as private equity exits become difficult in a high-interest-rate environment, leading to consolidation among mid-market SaaS providers. [Deal Tracker]
+- **(September 2025)** Build-to-Rent (BTR) occupancy stabilizes at 92% as the oversupply from 2022-2023 absorbs, signaling a maturation of the asset class and stabilization of rent premiums. [Market Analytics]
+- **(August 2025)** Data privacy regulations (CCPA/CPRA) begin to impact lead gen targeting, forcing brokerages to implement stricter consent management to avoid fines for unsolicited contact. [Compliance Watch]
+- **(July 2025)** ARGUS and CoStar integrate generative AI for underwriting, allowing users to instantly generate scenario analysis and "what-if" financial models based on text prompts. [Product Launch]

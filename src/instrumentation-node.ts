@@ -48,6 +48,10 @@ export async function registerNode(): Promise<void> {
   // creates a real task, writes real work logs and reports to KRONOS.
   setTimeout(async () => {
     try {
+      if ((process.env.OPS_LOOP_ENABLED ?? '1') === '0') {
+        console.log('[Instrumentation] 24/7 real-ops engine disabled via OPS_LOOP_ENABLED=0');
+        return;
+      }
       const { startOpsLoop } = await import('@/lib/workforce/ops');
       startOpsLoop(4 * 60 * 1000); // one real job every 4 minutes
     } catch (error) {

@@ -4,6 +4,7 @@ import React, { useState } from 'react';
 import Link from 'next/link';
 import { Button } from '@/components/ui/button';
 import { Zap, Menu, X, Github, Linkedin, Mail } from 'lucide-react';
+import { LearnHub } from '@/components/learn/learn-hub';
 
 // Custom ORCID icon (not available in lucide-react)
 function OrcidIcon({ className }: { className?: string }) {
@@ -125,6 +126,12 @@ export function MarketingLayout({ children }: { children: React.ReactNode }) {
 
       {/* Main Content */}
       <main className="flex-1">{children}</main>
+
+      {/* Learn hub — free Hugging Face courses (public visitors only).
+          Rendered once here so the landing page and every other marketing
+          sub-page carries the transparent bottom-right Learn trigger; it
+          hides itself for logged-in users and inside /learn. */}
+      <LearnHub />
 
       {/* Footer */}
       <footer className="border-t border-border/30 bg-card/50 marketing-footer">

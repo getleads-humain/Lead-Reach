@@ -96,6 +96,7 @@ export async function updateSession(request: NextRequest) {
     '/knowledge',          // Knowledge base admin UI (preview-accessible)
     '/email-ops',          // Email Ops Console — has its own founder-only gate
     '/email-ops/login',    // Founder login for the agentic email workspace
+    '/learn',              // LeadReach AI University — free Hugging Face courses, public by design
   ];
 
   // API routes that should be accessible without auth
