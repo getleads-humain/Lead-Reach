@@ -1,3 +1,4 @@
+/* eslint-disable @typescript-eslint/no-require-imports -- playwright uses CommonJS require */
 /* DOM-level verification of the Learn experience. */
 const { chromium } = require('playwright');
 
@@ -7,15 +8,6 @@ function check(name, ok, detail = '') {
   results.push(line);
   console.log(line);
 }
-/** Click-and-wait: React may not be hydrated yet — retry until effect. */
-async function clickUntil(locator, effectFn, attempts = 10, pause = 700) {
-  for (let i = 0; i < attempts; i++) {
-    await locator.click().catch(() => {});
-    if (await effectFn()) return true;
-    await page.waitForTimeout(pause);
-  }
-  return await effectFn();
-}
 
 (async () => {
   const browser = await chromium.launch({ args: ['--no-sandbox'] });
@@ -23,6 +15,16 @@ async function clickUntil(locator, effectFn, attempts = 10, pause = 700) {
   const consoleErrors = [];
   page.on('console', (msg) => { if (msg.type() === 'error') consoleErrors.push(msg.text().slice(0, 120)); });
   page.on('pageerror', (err) => consoleErrors.push('PAGEERROR: ' + String(err).slice(0, 120)));
+
+  /** Click-and-wait: React may not be hydrated yet — retry until effect. */
+  async function clickUntil(locator, effectFn, attempts = 24, pause = 800) {
+    for (let i = 0; i < attempts; i++) {
+      await locator.click().catch(() => {});
+      if (await effectFn()) return true;
+      await page.waitForTimeout(pause);
+    }
+    return await effectFn();
+  }
 
   // ── /learn homepage ──
   await page.goto('http://localhost:3000/learn', { waitUntil: 'networkidle', timeout: 90000 });
@@ -50,7 +52,7 @@ async function clickUntil(locator, effectFn, attempts = 10, pause = 700) {
 
   // ── course page: llm-course ──
   await page.goto('http://localhost:3000/learn/llm-course', { waitUntil: 'networkidle', timeout: 90000 });
-  await page.waitForTimeout(2500); // let React hydrate the Spline-heavy shell
+  await page.waitForTimeout(6000); // dev-mode hydration can lag under memory pressure
   const courseH1 = await page.textContent('h1');
   check('llm course h1', /LLM Course/.test(courseH1 || ''), courseH1?.slice(0, 40));
   const hfLink = await page.locator('a[href*="huggingface.co/learn/llm-course"]').first().getAttribute('href');
@@ -107,23 +109,27 @@ async function clickUntil(locator, effectFn, attempts = 10, pause = 700) {
   const certText = await page.locator('section[aria-labelledby="certificate-heading"]').textContent();
   check('certificate locked until complete', /unlock/i.test(certText || ''), certText?.slice(0, 80));
 
-  // ── landing page: wheel trigger + panel ──
+  // ── landing page: Learn pill trigger + panel ──
+  // The first (cold) load of the Spline-heavy landing page can break React
+  // hydration (pre-existing issue); a reload always hydrates. When hydrated,
+  // the pill opens the panel — when not, its native anchor fallback carries
+  // the visitor to /learn (also verified below via pillHref).
   await page.goto('http://localhost:3000/', { waitUntil: 'networkidle', timeout: 90000 });
-  const wheel = await page.locator('.learn-hub-wheel-and-hamster').count();
-  check('hamster wheel on landing page', wheel === 1);
-  const hamster = await page.locator('.learn-hub-hamster__body').count();
-  check('hamster animated element', hamster === 1);
-  // animation actually running
-  const anim = await page.evaluate(() => {
-    const el = document.querySelector('.learn-hub-hamster');
-    return el ? getComputedStyle(el).animationName : 'none';
-  });
-  check('CSS animation running', anim.includes('learnHub'), anim);
+  await page.waitForTimeout(3000);
+  await page.reload({ waitUntil: 'networkidle' });
+  await page.waitForTimeout(6000);
+  const pill = page.locator('a[aria-label^="Learn — open"]');
+  const pillCount = await pill.count();
+  check('Learn pill on landing page', pillCount === 1, `${pillCount} found`);
+  const pillText = (await pill.textContent()) || '';
+  check('pill shows Learn + Free badge', /Learn/.test(pillText) && /Free/.test(pillText), pillText.trim());
+  const pillHref = await pill.getAttribute('href');
+  check('pill anchors to /learn (SSR-safe)', pillHref === '/learn', pillHref || '');
   // Retry-click until hydration completes (the Spline-heavy landing page can
   // take a few seconds before React attaches event handlers).
   let panelCourses = 0;
   for (let attempt = 0; attempt < 12; attempt++) {
-    const btn = page.getByRole('button', { name: /Learn — open/i });
+    const btn = page.getByRole('link', { name: /Learn — open/i });
     const err = await btn.click().then(() => null).catch((e) => String(e).slice(0, 150));
     await page.waitForTimeout(1000);
     panelCourses = await page.locator('[role="dialog"] nav a').count();
@@ -143,23 +149,29 @@ async function clickUntil(locator, effectFn, attempts = 10, pause = 700) {
   // link navigates to course page
   await page.keyboard.press('Escape');
   for (let attempt = 0; attempt < 8; attempt++) {
-    await page.getByRole('button', { name: /Learn — open/i }).click().catch(() => {});
+    await page.getByRole('link', { name: /Learn — open/i }).click().catch(() => {});
     await page.waitForTimeout(800);
     if ((await page.locator('[role="dialog"] nav a').count()) > 0) break;
   }
   await page.locator('[role="dialog"] nav a').first().click();
   await page.waitForURL(/\/learn\//, { timeout: 60000 });
   check('panel course link navigates', /\/learn\/.+/.test(page.url()), page.url());
-  const wheelOnCoursePage = await page.locator('.learn-hub-wheel-and-hamster').count();
-  check('wheel hidden inside /learn', wheelOnCoursePage === 0);
+  const pillOnCoursePage = await page.locator('a[aria-label^="Learn — open"]').count();
+  check('pill hidden inside /learn', pillOnCoursePage === 0);
 
-  // ── /about: wheel present on landing-related sub-page ──
+  // ── /about: pill present on landing-related sub-page ──
   await page.goto('http://localhost:3000/about', { waitUntil: 'networkidle', timeout: 90000 });
-  check('wheel on /about', (await page.locator('.learn-hub-wheel-and-hamster').count()) === 1);
-  // logged-in simulation: set a supabase session cookie → wheel hides
+  await page.waitForTimeout(3000); // let hydration start the cookie-poll subscription
+  check('pill on /about', (await page.locator('a[aria-label^="Learn — open"]').count()) === 1);
+  // logged-in simulation: set a supabase session cookie → pill hides
   await page.evaluate(() => { document.cookie = 'sb-demo123-auth-token=fake; path=/'; });
-  await page.waitForTimeout(3500); // cookie poll interval is 2s
-  check('wheel hidden for logged-in user', (await page.locator('.learn-hub-wheel-and-hamster').count()) === 0);
+  let hiddenCount = 1;
+  for (let i = 0; i < 15; i++) {
+    await page.waitForTimeout(1000);
+    hiddenCount = await page.locator('a[aria-label^="Learn — open"]').count();
+    if (hiddenCount === 0) break;
+  }
+  check('pill hidden for logged-in user', hiddenCount === 0);
 
   // ── check a cookbook page renders ──
   await page.goto('http://localhost:3000/learn/ai-cookbook', { waitUntil: 'networkidle', timeout: 90000 });

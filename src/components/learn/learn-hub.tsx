@@ -1,17 +1,12 @@
 /**
- * From Uiverse.io by Nawsome - https://uiverse.io/Nawsome/wet-mayfly-23
- * MIT License, Copyright (c) Nawsome
+ * Learn hub — the public entry point to LeadReach AI University.
  *
- * Adapted for LeadReach as the "Learn" trigger:
- * - generic Uiverse class names were renamed to the scoped .learn-hub-*
- *   family (see globals.css) to avoid collisions; the look, animation
- *   timing and behaviour are unchanged. The wheel is transparent and
- *   floats over the page.
- * - rendered from MarketingLayout, so it appears on the landing page and
- *   every other public marketing sub-page — but NOT for logged-in users
- *   (a Supabase session cookie hides it) and not inside /learn itself.
- * - clicking the wheel opens the free Hugging Face course library and
- *   the LeadReach AI University entrance (/learn).
+ * A sleek, glassmorphic "Learn" trigger fixed to the bottom-right corner of
+ * every public marketing page (rendered from MarketingLayout). Clicking it
+ * opens the free-course library panel: the 13 Hugging Face courses, the
+ * visitor's local progress, and the entrance to the full university at
+ * /learn. It hides itself for logged-in users (Supabase session cookie) and
+ * inside /learn, and is SEO-friendly: real anchors, crawlable destinations.
  */
 
 'use client';
@@ -244,7 +239,7 @@ export function LearnHub() {
         </div>
       )}
 
-      {/* ── Trigger: transparent hamster wheel + Learn label ── */}
+      {/* ── Trigger: sleek glassmorphic "Learn" pill ── */}
       {/* Rendered as an anchor to /learn with a preventDefault'd onClick:
           when React is hydrated, the click toggles this panel (SPA UX);
           if the landing page's heavy 3D shell delays or breaks hydration,
@@ -259,33 +254,14 @@ export function LearnHub() {
         aria-expanded={open}
         aria-haspopup="dialog"
         aria-label="Learn — open the free AI university and course library"
-        className="group flex cursor-pointer flex-col items-center gap-1.5 rounded-2xl bg-transparent p-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2"
+        className="group flex cursor-pointer items-center gap-2 rounded-full border border-border/50 bg-card/70 px-4 py-2.5 shadow-xl shadow-black/5 backdrop-blur-xl transition-all duration-300 hover:-translate-y-0.5 hover:border-emerald-500/50 hover:bg-card/90 hover:shadow-emerald-500/15 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 active:translate-y-0 active:scale-95"
       >
-        {/* From Uiverse.io by Nawsome - https://uiverse.io/Nawsome/wet-mayfly-23
-            (scoped .learn-hub-* classes; animation unchanged) */}
-        <div
-          aria-hidden="true"
-          className="learn-hub-wheel-and-hamster transition-transform duration-300 group-hover:scale-105 group-active:scale-95"
-        >
-          <div className="learn-hub-wheel" />
-          <div className="learn-hub-hamster">
-            <div className="learn-hub-hamster__body">
-              <div className="learn-hub-hamster__head">
-                <div className="learn-hub-hamster__ear" />
-                <div className="learn-hub-hamster__eye" />
-                <div className="learn-hub-hamster__nose" />
-              </div>
-              <div className="learn-hub-hamster__limb learn-hub-hamster__limb--fr" />
-              <div className="learn-hub-hamster__limb learn-hub-hamster__limb--fl" />
-              <div className="learn-hub-hamster__limb learn-hub-hamster__limb--br" />
-              <div className="learn-hub-hamster__limb learn-hub-hamster__limb--bl" />
-              <div className="learn-hub-hamster__tail" />
-            </div>
-          </div>
-          <div className="learn-hub-spoke" />
-        </div>
-        <span className="rounded-full border border-border/40 bg-card/80 px-3 py-1 text-xs font-semibold text-foreground shadow-sm backdrop-blur-sm transition-colors group-hover:border-emerald-500/40 group-hover:text-emerald-500">
+        <GraduationCap className="h-4 w-4 shrink-0 text-emerald-500 transition-transform duration-300 group-hover:-translate-y-px" />
+        <span className="text-sm font-semibold tracking-wide text-foreground transition-colors group-hover:text-emerald-500">
           Learn
+        </span>
+        <span className="rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider text-emerald-600 dark:text-emerald-400">
+          Free
         </span>
       </a>
     </div>

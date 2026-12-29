@@ -1,3 +1,4 @@
+/* eslint-disable @typescript-eslint/no-require-imports -- playwright uses CommonJS require */
 /* Screenshot key learn pages for visual verification. */
 const { chromium } = require('playwright');
 
@@ -14,7 +15,7 @@ const { chromium } = require('playwright');
   for (const [path, name] of shots) {
     try {
       await page.goto('http://localhost:3000' + path, { waitUntil: 'networkidle', timeout: 90000 });
-      await page.waitForTimeout(1200);
+      await page.waitForTimeout(2500);
       await page.screenshot({ path: `/tmp/render/${name}.png`, fullPage: false });
       console.log('OK', name);
     } catch (e) {
