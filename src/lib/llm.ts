@@ -248,9 +248,22 @@ async function sdkChatCompletion(params: {
     max_tokens: params.max_tokens,
     thinking: { type: 'disabled' },
   };
-  const completion = await zai.chat.completions.create(body);
-  if (!completion || !Array.isArray(completion.choices)) return null;
-  return completion;
+  try {
+    const completion = await withMutedSdkNoise<any>(() => zai.chat.completions.create(body) as any);
+    if (!completion || !Array.isArray(completion.choices)) return null;
+    return completion;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (isMissingTokenError(msg)) {
+      // Environmental: this process booted before an exec session attached a
+      // token. Drop the token-less platform instance; the JWT-direct
+      // fallback (which works) takes over for chat. Returning null lets the
+      // caller fall through to directChatCompletion.
+      notePlatformGatewayFailure(err);
+      return null;
+    }
+    throw err;
+  }
 }
 
 async function directChatCompletion(params: {
@@ -342,6 +355,89 @@ let zaiTokenUsed = '';
 let zaiMode: 'platform' | 'jwt' | null = null;
 
 /**
+ * Platform-gateway session-token availability
+ * ============================================
+ *
+ * The platform `.z-ai-config` (/etc/.z-ai-config) only carries a session
+ * token (sent as the `X-Token` header) while an interactive exec session is
+ * attached to this sandbox. Long-lived background processes — the production
+ * server started by the platform boot and the 24/7 ops loop inside it — may
+ * boot BEFORE any session token exists. Every SDK call from such a process
+ * then fails with 401 "missing X-Token header" and the SDK's internal
+ * console.error ("Failed to invoke remote function: Error: …") spams the
+ * server log on every ops cycle.
+ *
+ * When we detect that specific environmental 401 we mark the platform
+ * gateway unavailable for a 30-minute window so that:
+ *   - functions.invoke fails fast and quietly (no network round-trip),
+ *     letting callers (searchWeb / discovery) degrade to their own engines
+ *   - chat falls straight through to the JWT-direct path, which works fine
+ *   - nothing prints error-level lines for a known environmental condition
+ */
+let platformGatewayDisabledUntil = 0;
+const PLATFORM_GATEWAY_RETRY_MS = 30 * 60 * 1000;
+let platformGatewayNoticeLogged = false;
+
+export const SDK_PLATFORM_UNAVAILABLE_MSG =
+  'platform gateway has no session token — SDK remote functions unavailable in this process';
+
+export function isPlatformGatewayAvailable(): boolean {
+  return Date.now() >= platformGatewayDisabledUntil;
+}
+
+function isMissingTokenError(msg: string): boolean {
+  return /missing X-Token header/i.test(msg);
+}
+
+/**
+ * Mark the platform gateway as token-less for the next 30 minutes (after a
+ * 401 "missing X-Token header" failure) and drop the cached token-less
+ * platform instance so the next attempt rebuilds from scratch once the TTL
+ * expires. Safe to call with any error — non-token failures are ignored.
+ */
+export function notePlatformGatewayFailure(err: unknown): void {
+  const msg = err instanceof Error ? err.message : String(err);
+  if (!isMissingTokenError(msg)) return;
+  platformGatewayDisabledUntil = Date.now() + PLATFORM_GATEWAY_RETRY_MS;
+  zaiInstance = null;
+  zaiTokenUsed = '';
+  zaiMode = null;
+  if (!platformGatewayNoticeLogged) {
+    platformGatewayNoticeLogged = true;
+    console.log(
+      `[getSDK] Platform gateway has no session token (background process booted before an exec session attached) — ` +
+        `SDK remote functions quiet-disabled for ${PLATFORM_GATEWAY_RETRY_MS / 60000}min; chat uses the JWT direct path`,
+    );
+  }
+}
+
+/**
+ * The SDK prints its own console.error lines ("Failed to invoke remote
+ * function: …", "Failed to make API request: …") before re-throwing — our
+ * callers already log the failure with context, so those lines are pure
+ * duplicates, and the known environmental 401 variant would otherwise spam
+ * the server log every ops cycle. Mute exactly those two prefixes while an
+ * SDK call is in flight (depth-counted so nested/concurrent calls restore
+ * the original console.error correctly).
+ */
+let sdkMuteDepth = 0;
+function withMutedSdkNoise<T>(fn: () => Promise<T>): Promise<T> {
+  const orig = console.error;
+  if (sdkMuteDepth === 0) {
+    console.error = (...args: unknown[]) => {
+      const first = typeof args[0] === 'string' ? args[0] : '';
+      if (/^Failed to (?:invoke remote function|make API request)/.test(first)) return;
+      orig(...(args as Parameters<typeof console.error>));
+    };
+  }
+  sdkMuteDepth++;
+  return fn().finally(() => {
+    sdkMuteDepth--;
+    if (sdkMuteDepth === 0) console.error = orig;
+  });
+}
+
+/**
  * Get a z-ai-web-dev-sdk instance.
  *
  * Priority order:
@@ -371,15 +467,22 @@ async function getSDK(): Promise<any> {
   const ZAI = (await import('z-ai-web-dev-sdk')).default;
 
   // ── 1. Platform gateway (sandbox) ──
-  try {
-    zaiInstance = await ZAI.create();
-    zaiMode = 'platform';
-    zaiTokenUsed = '';
-    console.log('[getSDK] Created ZAI instance from platform .z-ai-config gateway');
-    return zaiInstance;
-  } catch (platformErr) {
-    const pmsg = platformErr instanceof Error ? platformErr.message : String(platformErr);
-    console.log(`[getSDK] Platform .z-ai-config unavailable (${pmsg.slice(0, 80)}) — falling back to JWT config`);
+  // Skipped while the gateway is known to lack a session token (see
+  // notePlatformGatewayFailure): a fresh token-less instance would just 401
+  // again on every call.
+  if (Date.now() < platformGatewayDisabledUntil) {
+    console.log('[getSDK] Platform gateway known token-less — skipping to JWT config');
+  } else {
+    try {
+      zaiInstance = await ZAI.create();
+      zaiMode = 'platform';
+      zaiTokenUsed = '';
+      console.log('[getSDK] Created ZAI instance from platform .z-ai-config gateway');
+      return zaiInstance;
+    } catch (platformErr) {
+      const pmsg = platformErr instanceof Error ? platformErr.message : String(platformErr);
+      console.log(`[getSDK] Platform .z-ai-config unavailable (${pmsg.slice(0, 80)}) — falling back to JWT config`);
+    }
   }
 
   // ── 2. JWT config (production) ──
@@ -420,14 +523,27 @@ export async function invokeSDKFunction(
   functionName: string,
   args: Record<string, unknown>,
 ): Promise<unknown> {
+  // Fail fast (and quietly) when the platform gateway is known to lack a
+  // session token: functions.invoke ONLY exists on that gateway, so there is
+  // no fallback — callers (searchWeb / discovery) degrade to their own
+  // engines. Avoids the network round-trip AND the SDK's noisy 401 log.
+  if (Date.now() < platformGatewayDisabledUntil) {
+    throw new Error(SDK_PLATFORM_UNAVAILABLE_MSG);
+  }
   let lastError: unknown = null;
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
       const zai = await getSDK();
-      return await zai.functions.invoke(functionName, args);
+      return await withMutedSdkNoise(() => zai.functions.invoke(functionName, args));
     } catch (err) {
       lastError = err;
       const msg = err instanceof Error ? err.message : String(err);
+      if (isMissingTokenError(msg)) {
+        // Environmental 401 — mark the gateway unavailable, skip the noisy
+        // retry and the warn line (the notice is logged once inside note…).
+        notePlatformGatewayFailure(err);
+        throw err;
+      }
       console.warn(`[invokeSDKFunction] ${functionName} attempt ${attempt + 1} failed: ${msg.slice(0, 120)}`);
       // Back off before the retry when rate-limited (429) instead of
       // hammering the gateway again in the same millisecond.

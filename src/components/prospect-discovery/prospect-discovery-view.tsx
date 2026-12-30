@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState, useRef, useEffect, useCallback } from 'react';
+import React, { useState, useRef, useEffect, useCallback, useMemo } from 'react';
 import { Card, CardContent } from '@/components/ui/card';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -1046,6 +1046,63 @@ export function ProspectDiscoveryView() {
   const [context, setContext] = useState<ConversationContext>({
     recentProspects: [], activeICP: null, lastIntent: null, lastPersona: null, userPreferences: {},
   });
+
+  // ─── ICP Builder integration ────────────────────────────────────────
+  // Pin an ICP profile (from the ICP Builder tool) and every discovery
+  // run scores its prospects against it: the pinned ICP rides along in
+  // the conversation context (activeICP), which the Judge agent uses for
+  // fit scoring and Echo uses for ICP-aware suggestions. This is the
+  // "ICP Builder → Prospect Discovery" data flow.
+  const [icpProfiles, setIcpProfiles] = useState<Array<{
+    id: string; name: string; description: string | null;
+    industries: string[]; companySizes: string[]; locations: string[];
+    requiredTech: string[]; preferredTech: string[]; revenueRange: string | null;
+    values: string[]; challenges: string[]; goals: string[];
+    buyingSignals: string[]; engagementPatterns: string[];
+    budgetRange: string | null; decisionTimeline: string | null;
+    criteria: Record<string, unknown> | string;
+  }>>([]);
+  const [pinnedIcpId, setPinnedIcpId] = useState<string>('');
+
+  // Load saved ICP profiles once; restore the pinned selection from a
+  // previous session (localStorage — survives view switches, not reboots).
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const res = await fetch('/api/icp');
+        if (!res.ok) return;
+        const data = await res.json();
+        if (!cancelled && Array.isArray(data.profiles)) setIcpProfiles(data.profiles);
+      } catch { /* ICP integration is optional — discovery works without it */ }
+    })();
+    try { const saved = window.localStorage.getItem('pd-pinned-icp'); if (saved) setPinnedIcpId(saved); } catch { /* private mode */ }
+    return () => { cancelled = true; };
+  }, []);
+  useEffect(() => {
+    try { window.localStorage.setItem('pd-pinned-icp', pinnedIcpId); } catch { /* private mode */ }
+  }, [pinnedIcpId]);
+
+  const pinnedIcp = useMemo(() => {
+    if (!pinnedIcpId) return null;
+    const p = icpProfiles.find((x) => x.id === pinnedIcpId);
+    if (!p) return null;
+    return {
+      name: p.name,
+      description: p.description || '',
+      firmographic: {
+        industries: p.industries || [],
+        companySizes: p.companySizes || [],
+        locations: p.locations || [],
+        revenueRange: p.revenueRange || 'Any',
+      },
+      technographic: { requiredTech: p.requiredTech || [], preferredTech: p.preferredTech || [] },
+      psychographic: { values: p.values || [], challenges: p.challenges || [], goals: p.goals || [] },
+      behavioral: { buyingSignals: p.buyingSignals || [], engagementPatterns: p.engagementPatterns || [] },
+      economic: { budgetRange: p.budgetRange || 'Any', decisionTimeline: p.decisionTimeline || 'Any' },
+      criteria: typeof p.criteria === 'string' ? p.criteria : JSON.stringify(p.criteria || {}),
+    };
+  }, [pinnedIcpId, icpProfiles]);
   const [suggestedActions, setSuggestedActions] = useState<SuggestedAction[]>([]);
   const [workspaceOpen, setWorkspaceOpen] = useState(true);
   const [sessionId, setSessionId] = useState<string | null>(null);
@@ -1127,6 +1184,10 @@ export function ProspectDiscoveryView() {
     setQuery('');
     // (No checkpoint to clear — the pipeline always starts fresh.)
 
+    // The pinned ICP (ICP Builder integration) takes precedence over any
+    // in-conversation ICP for this request — the user explicitly chose it.
+    const contextWithIcp = pinnedIcp ? { ...context, activeICP: pinnedIcp } : context;
+
     // Add user message
     const userMsg: AgentMessage = { id: `user-${Date.now()}`, role: 'user', content: text, timestamp: new Date() };
     setMessages(prev => [...prev, userMsg]);
@@ -1193,7 +1254,7 @@ export function ProspectDiscoveryView() {
             'Content-Type': 'application/json',
             'Accept': 'text/event-stream',
           },
-          body: JSON.stringify({ message: text, context }),
+          body: JSON.stringify({ message: text, context: contextWithIcp }),
           signal: controller.signal,
           // keepalive:true is for one-shot requests, not streams — leave default.
         });
@@ -1489,7 +1550,7 @@ export function ProspectDiscoveryView() {
         }>('/api/prospect-discovery/chat', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ message: text, context }),
+          body: JSON.stringify({ message: text, context: contextWithIcp }),
         });
 
         if (result.success && result.message) {
@@ -1561,7 +1622,7 @@ export function ProspectDiscoveryView() {
         }),
       }).catch(() => { /* Non-critical */ });
     }
-  }, [query, isSearching, messages, context, user, sessionId, pipelineState]);
+  }, [query, isSearching, messages, context, user, sessionId, pipelineState, pinnedIcp]);
 
   const handleConvertToLead = async (messageId: string, prospect: ProspectResult) => {
     try {
@@ -1603,6 +1664,20 @@ export function ProspectDiscoveryView() {
             </p>
           </div>
           <div className="flex items-center gap-2">
+            <div className="flex items-center gap-1.5 px-2 py-1 rounded-md bg-secondary/20"
+              title="Score every discovered prospect against an ICP profile from the ICP Builder — the Judge agent uses it for fit scoring">
+              <Target className="h-3 w-3 text-violet-400" />
+              <select
+                value={pinnedIcpId}
+                onChange={(e) => setPinnedIcpId(e.target.value)}
+                className="bg-transparent text-[10px] font-medium text-foreground outline-none cursor-pointer max-w-[170px]"
+              >
+                <option value="" className="bg-card text-foreground">No scoring ICP</option>
+                {icpProfiles.map((p) => (
+                  <option key={p.id} value={p.id} className="bg-card text-foreground">{p.name}</option>
+                ))}
+              </select>
+            </div>
             <div className="flex items-center gap-1.5 px-2 py-1 rounded-md bg-secondary/20" title={`AI: ${aiHealth}`}>
               {aiHealth === 'healthy' && <div className="h-2 w-2 rounded-full bg-emerald-400 animate-pulse" />}
               {aiHealth === 'degraded' && <div className="h-2 w-2 rounded-full bg-amber-400" />}

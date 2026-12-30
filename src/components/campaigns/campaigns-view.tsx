@@ -100,6 +100,8 @@ export function CampaignsView() {
     setActiveView,
     setSelectedCampaignId,
     setAutoRunPipelineOnSelect,
+    icpPrefill,
+    setIcpPrefill,
   } = useAppStore();
   const [campaigns, setCampaigns] = useState<CampaignWithCounts[]>([]);
   const [loading, setLoading] = useState(true);
@@ -133,6 +135,31 @@ export function CampaignsView() {
     setAiBrief(null);
     setAiBriefError(null);
   };
+
+  // ── ICP Builder → Campaigns data flow ──────────────────────
+  // When the ICP Builder's "Use in Campaign" button navigates here, it
+  // stores the profile's criteria as icpPrefill. Open the create dialog
+  // pre-populated from them (industry, locations, sizes, tech keywords),
+  // then clear the prefill so it is single-use.
+  useEffect(() => {
+    if (!icpPrefill) return;
+    setFormName(icpPrefill.name ? `${icpPrefill.name} Campaign` : '');
+    setFormIndustry((icpPrefill.industries || []).join(', '));
+    setFormLocation((icpPrefill.locations || []).join(', '));
+    setFormSize((icpPrefill.companySizes || []).slice(0, 1).join(''));
+    setFormKeywords(
+      [...(icpPrefill.tech || []), ...(icpPrefill.industries || [])].slice(0, 8).join(' '),
+    );
+    setFormDesc(
+      `Targeting based on ICP "${icpPrefill.name}": ` +
+        `${(icpPrefill.industries || []).join(', ') || 'any industry'}` +
+        `${(icpPrefill.locations || []).length ? ` in ${(icpPrefill.locations || []).join(', ')}` : ''}` +
+        `${(icpPrefill.companySizes || []).length ? `, size ${(icpPrefill.companySizes || []).join('/')}` : ''}.`,
+    );
+    setCreateOpen(true);
+    setIcpPrefill(null);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- single-use prefill consumption; form setters are stable
+  }, [icpPrefill]);
 
   const generateAIBrief = useCallback(async (campaignId: string) => {
     setAiBriefLoading(true);

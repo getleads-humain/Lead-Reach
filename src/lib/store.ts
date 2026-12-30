@@ -3,6 +3,22 @@ import { persist } from 'zustand/middleware';
 import type { ViewType, AgentInfo, Notification, AgentName, UserProfile, PortfolioItem } from './types';
 import { AGENT_DEFINITIONS, EMPTY_USER_PROFILE } from './types';
 
+/**
+ * ICP → Campaign prefill payload.
+ *
+ * Set by the ICP Builder's "Use in Campaign" button so the Campaigns
+ * create dialog opens pre-populated from the ICP profile (name, industry
+ * keywords, locations, company sizes, tech). Cleared by CampaignsView
+ * after it consumes the prefill — session-only (never persisted).
+ */
+export interface IcpPrefill {
+  name: string;
+  industries: string[];
+  locations: string[];
+  companySizes: string[];
+  tech: string[];
+}
+
 interface AppState {
   activeView: ViewType;
   selectedCampaignId: string | null;
@@ -27,6 +43,9 @@ interface AppState {
    */
   autoRunPipelineOnSelect: boolean;
 
+  /** ICP Builder → Campaigns prefill (see IcpPrefill). Null when unused. */
+  icpPrefill: IcpPrefill | null;
+
   setActiveView: (view: ViewType) => void;
   setSelectedCampaignId: (id: string | null) => void;
   setSelectedLeadId: (id: string | null) => void;
@@ -42,6 +61,7 @@ interface AppState {
   updatePortfolioItem: (id: string, update: Partial<PortfolioItem>) => void;
   resetUserProfile: () => void;
   setAutoRunPipelineOnSelect: (v: boolean) => void;
+  setIcpPrefill: (p: IcpPrefill | null) => void;
 }
 
 const initialAgentStatuses: Record<AgentName, AgentInfo> = Object.fromEntries(
@@ -71,6 +91,7 @@ export const useAppStore = create<AppState>()(
       notifications: [],
       userProfile: EMPTY_USER_PROFILE,
       autoRunPipelineOnSelect: false,
+      icpPrefill: null,
 
       setActiveView: (view) => set({ activeView: view }),
       setSelectedCampaignId: (id) => set({ selectedCampaignId: id }),
@@ -132,6 +153,7 @@ export const useAppStore = create<AppState>()(
         })),
       resetUserProfile: () => set({ userProfile: EMPTY_USER_PROFILE }),
       setAutoRunPipelineOnSelect: (v) => set({ autoRunPipelineOnSelect: v }),
+      setIcpPrefill: (p) => set({ icpPrefill: p }),
     }),
     {
       name: 'leadreach-store',

@@ -16,7 +16,7 @@
 import { execFile } from 'child_process';
 import { promisify } from 'util';
 import { proxyRotator, USE_PROXY_ROTATION } from '@/lib/proxy-rotator';
-import { waitForRateLimit, releaseRateLimit, getSDK } from '@/lib/llm'; // Unified rate limiter + SDK with JWT auth
+import { waitForRateLimit, releaseRateLimit, getSDK, invokeSDKFunction, notePlatformGatewayFailure } from '@/lib/llm'; // Unified rate limiter + guarded SDK invocations
 import { searchWeb, directWebRead } from '@/lib/direct-search';
 import { fetchIPv4 } from '@/lib/network-helpers';
 import { bloodRead } from '@/lib/blood-browser';
@@ -395,7 +395,13 @@ async function runCommand(command: string, args: string[] = [], timeout = EXEC_T
     // Instead of throwing, return empty result with error info
     // This prevents uncaught errors from crashing the server process
     const errMsg = err.message || 'Command execution failed';
-    console.warn(`[runCommand] Command failed: ${errMsg.slice(0, 200)}`);
+    if (/spawn\s+\S+\s+ENOENT/i.test(errMsg)) {
+      // Missing binary is an environmental condition, not a server error —
+      // callers cache it (e.g. mcporterUnavailable) and skip future spawns.
+      console.log(`[runCommand] Binary not installed on this host: ${errMsg.slice(0, 120)}`);
+    } else {
+      console.warn(`[runCommand] Command failed: ${errMsg.slice(0, 200)}`);
+    }
     return { stdout: '', stderr: errMsg };
   }
 }
@@ -755,8 +761,9 @@ export async function exaSearch(query: string, numResults = 25): Promise<ToolRes
     const searchResult = await retryWithBackoff(async () => {
       await waitForRateLimit();
       try {
-        const zai = await getSDK(); // Uses JWT auth from zhipu-jwt.ts
-        return await zai.functions.invoke('web_search', {
+        // invokeSDKFunction (not a raw zai.functions.invoke) so the platform
+        // gateway token-less state is detected, marked and muted centrally.
+        return await invokeSDKFunction('web_search', {
           query,
           num: numResults,
         });
@@ -778,6 +785,9 @@ export async function exaSearch(query: string, numResults = 25): Promise<ToolRes
     }
   } catch (sdkError) {
     const msg = sdkError instanceof Error ? sdkError.message : 'Unknown error';
+    // Mark the platform gateway token-less when that is the cause, so later
+    // calls fail fast instead of re-401-ing on every search.
+    notePlatformGatewayFailure(sdkError);
     console.warn(`[exaSearch] z-ai-web-dev-sdk failed: ${msg.slice(0, 200)}`);
   }
 
@@ -787,10 +797,19 @@ export async function exaSearch(query: string, numResults = 25): Promise<ToolRes
   // retried the spawn and logged a noisy failure.
   if (!mcporterUnavailable) {
     try {
-      const { stdout } = await runCommand(
+      const { stdout, stderr } = await runCommand(
         'mcporter', ['call', `exa.web_search_exa(query: "${sanitizeCommandArg(query)}", numResults: ${numResults})`],
         25000,
       );
+
+      // runCommand NEVER throws — it catches the spawn error and returns it
+      // in stderr. Detect the missing-binary case from that returned stderr
+      // (previously the unreachable catch below never ran, so mcporter was
+      // re-spawned — and logged a failure — on EVERY search).
+      if (stderr && /spawn\s+mcporter|ENOENT/i.test(stderr)) {
+        mcporterUnavailable = true;
+        console.log('[exaSearch] mcporter binary not available on this host — skipping it on future searches');
+      }
 
       const parsed = safeJsonParse<Record<string, unknown>[]>(stdout);
       if (parsed && Array.isArray(parsed) && parsed.length > 0) {
@@ -2337,8 +2356,6 @@ export async function discoverBusinesses(
 
   // ===== PRIMARY: Use z-ai-web-dev-sdk web_search with PAGINATION =====
   try {
-    const zai = await getSDK(); // Uses JWT auth from zhipu-jwt.ts
-
     for (const searchQuery of searchQueries) {
       let previousCount = allResults.length;
 
@@ -2347,7 +2364,10 @@ export async function discoverBusinesses(
           await waitForRateLimit(); // Unified rate limiter (shared with LLM calls)
           let newResultsThisPage = 0;
           try {
-            const searchResult = await zai.functions.invoke('web_search', {
+            // invokeSDKFunction (not a raw zai.functions.invoke) so the
+            // platform gateway token-less state is detected, marked and muted
+            // centrally.
+            const searchResult = await invokeSDKFunction('web_search', {
               query: page === 0 ? searchQuery : `${searchQuery} page ${page + 1}`,
               num: 50,
             });
@@ -2391,6 +2411,9 @@ export async function discoverBusinesses(
       return makeResult(allResults, 'multi', 'z-ai-web-dev-sdk Exhaustive Deep Discovery');
     }
   } catch (sdkError) {
+    // Mark the platform gateway token-less when that is the cause, so later
+    // discovery runs fail fast instead of re-401-ing on every query.
+    notePlatformGatewayFailure(sdkError);
     console.warn(`[discoverBusinesses] SDK initialization failed: ${sdkError instanceof Error ? sdkError.message.slice(0, 100) : 'Unknown'}`);
   }
 

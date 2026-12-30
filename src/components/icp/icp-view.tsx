@@ -34,6 +34,7 @@ import {
   ArrowRight,
   RefreshCw,
   FileText,
+  Telescope,
 } from 'lucide-react';
 import { useAppStore } from '@/lib/store';
 import { safeFetchJSON } from '@/lib/utils';
@@ -202,7 +203,7 @@ function ICPDetailView({ profile, onBack, onDelete }: {
   profile: ICPProfile; onBack: () => void; onDelete: (id: string) => void;
 }) {
   const [deleting, setDeleting] = useState(false);
-  const { setActiveView } = useAppStore();
+  const { setActiveView, setIcpPrefill } = useAppStore();
 
   const handleDelete = async () => {
     setDeleting(true);
@@ -494,8 +495,32 @@ function ICPDetailView({ profile, onBack, onDelete }: {
         </Button>
         <Button
           variant="outline"
+          className="gap-2 text-xs border-border/40 hover:border-emerald-500/30 hover:bg-emerald-500/5 hover:text-emerald-400"
+          onClick={() => {
+            // ICP → Prospect Discovery data flow: pin this ICP (the discovery
+            // view reads 'pd-pinned-icp' on mount) so the Judge agent scores
+            // every discovered prospect against it, then switch tools.
+            try { window.localStorage.setItem('pd-pinned-icp', profile.id); } catch { /* private mode */ }
+            setActiveView('prospect-discovery');
+          }}
+        >
+          <Telescope className="h-3.5 w-3.5" /> Prospect with ICP
+        </Button>
+        <Button
+          variant="outline"
           className="gap-2 text-xs border-border/40 hover:border-cyan-500/30 hover:bg-cyan-500/5 hover:text-cyan-400"
-          onClick={() => setActiveView('campaigns')}
+          onClick={() => {
+            // ICP → Campaigns data flow: prefill the create dialog with this
+            // profile's criteria, then switch to the Campaigns tool.
+            setIcpPrefill({
+              name: profile.name,
+              industries: profile.industries || [],
+              locations: profile.locations || [],
+              companySizes: profile.companySizes || [],
+              tech: [...(profile.requiredTech || []), ...(profile.preferredTech || [])],
+            });
+            setActiveView('campaigns');
+          }}
         >
           <Target className="h-3.5 w-3.5" /> Use in Campaign
         </Button>
@@ -571,6 +596,7 @@ export function ICPView() {
   const [isBuilding, setIsBuilding] = useState(false);
   const [builderICP, setBuilderICP] = useState<ICPResult | null>(null);
   const [saveNotification, setSaveNotification] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
+  const [buildingFromLeads, setBuildingFromLeads] = useState(false);
   const scrollRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
 
@@ -764,6 +790,35 @@ export function ICPView() {
 
   const selectedProfile = profiles.find((p) => p.id === selectedId);
 
+  // ── Leads → ICP Builder data flow ────────────────────────────────
+  // Aggregates the highest-scoring leads (server-side) into a new ICP
+  // profile — the reverse of "Score Leads". One click, no manual typing.
+  const handleBuildFromLeads = async () => {
+    setBuildingFromLeads(true);
+    setSaveNotification(null);
+    try {
+      const result = await safeFetchJSON<{
+        success: boolean; id?: string; profile?: ICPProfile; message?: string; error?: string;
+      }>('/api/icp', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'from_leads' }),
+      });
+      if (result.success !== false) {
+        await fetchProfiles();
+        if (result.id) setSelectedId(result.id);
+        setSaveNotification({ type: 'success', message: result.message || 'ICP built from your leads!' });
+      } else {
+        setSaveNotification({ type: 'error', message: result.error || 'Failed to build ICP from leads' });
+      }
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : 'Unknown error';
+      setSaveNotification({ type: 'error', message: `Failed to build ICP from leads: ${msg}` });
+    } finally {
+      setBuildingFromLeads(false);
+    }
+  };
+
   // ============================================================
   // Render
   // ============================================================
@@ -781,12 +836,24 @@ export function ICPView() {
             Define, refine, and manage your Ideal Customer Profiles across 6 strategic dimensions
           </p>
         </div>
-        <Button
-          className="bg-amber-500 hover:bg-amber-400 text-amber-950 dark:text-white font-semibold gap-2 text-xs"
-          onClick={handleStartBuilder}
-        >
-          <Plus className="h-3.5 w-3.5" /> Build New ICP
-        </Button>
+        <div className="flex items-center gap-2">
+          <Button
+            variant="outline"
+            className="gap-2 text-xs border-border/40 hover:border-emerald-500/30 hover:bg-emerald-500/5 hover:text-emerald-400"
+            disabled={buildingFromLeads}
+            onClick={handleBuildFromLeads}
+            title="Derive a new ICP profile from your highest-scoring leads (Leads → ICP Builder)"
+          >
+            {buildingFromLeads ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Users className="h-3.5 w-3.5" />}
+            Build from Leads
+          </Button>
+          <Button
+            className="bg-amber-500 hover:bg-amber-400 text-amber-950 dark:text-white font-semibold gap-2 text-xs"
+            onClick={handleStartBuilder}
+          >
+            <Plus className="h-3.5 w-3.5" /> Build New ICP
+          </Button>
+        </div>
       </div>
 
       {/* Notification */}

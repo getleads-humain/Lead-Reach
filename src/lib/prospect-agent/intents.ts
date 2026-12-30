@@ -586,6 +586,53 @@ function ruleBasedClassification(
   const prefixMatch = originalMsg.match(RESEARCH_PREFIX_RE);
   const strippedMsg = prefixMatch ? prefixMatch[1].trim() : originalMsg;
 
+  // ─── Category / discovery queries → market analysis ────────────
+  // "Find me marketing automation companies", "show me fintech startups
+  // in Berlin", "list cybersecurity vendors" ask for a CATEGORY of
+  // companies, not a single company. Previously these fell through to
+  // research_company with the whole stripped query as the "company
+  // name" (junk like "me marketing automation companies"), producing
+  // nonsense searches such as `"me marketing automation companies"
+  // email phone contact`. Route them to analyze_market with a clean
+  // topic so Sage surfaces real players in the space instead.
+  const CATEGORY_WORDS = 'companies|startups|businesses|vendors|suppliers|providers|tools|platforms|solutions|agencies|consultancies|competitors|players|leads|prospects|customers|clients';
+  const CATEGORY_WORD_RE = new RegExp(`\\b(?:${CATEGORY_WORDS})\\b`, 'i');
+  const DISCOVERY_VERB_RE = /^(?:find|show|list|give|suggest|recommend|discover|search|look for|get|identify|surface)\b/i;
+  const endsWithCategory = new RegExp(`\\b(?:${CATEGORY_WORDS})\\s*[?.!]?$`, 'i');
+  const categoryFollowedByQualifier = new RegExp(`\\b(?:${CATEGORY_WORDS})\\s+(?:in|that|which|who|with|for|like|near)\\b`, 'i');
+  if (DISCOVERY_VERB_RE.test(originalMsg) && CATEGORY_WORD_RE.test(strippedMsg) &&
+      (endsWithCategory.test(strippedMsg) || categoryFollowedByQualifier.test(strippedMsg))) {
+    // Topic = stripped query minus filler lead-ins, category words and
+    // dangling prepositions (e.g. "me marketing automation companies"
+    // → "marketing automation"; "startups in Berlin" → "Berlin").
+    const leadIns = 'me|us|some|a few|a|an|the|all|best|top|good|great|b2b';
+    const topic = strippedMsg
+      .replace(new RegExp(`^(?:${leadIns})\\b\\s*`, 'i'), '')
+      .replace(new RegExp(`\\b(?:${CATEGORY_WORDS})\\b`, 'gi'), ' ')
+      .replace(/\s+\b(?:in|within|across|from|around|near|at)\s*$/i, '')
+      .replace(/\s{2,}/g, ' ')
+      .trim();
+    if (topic.length >= 3) {
+      return {
+        intent: 'analyze_market',
+        persona: 'analyst',
+        confidence: 0.86,
+        reasoning: `Category/discovery query — analyzing the "${topic}" market to surface companies`,
+        extractedEntities: { companyName: null, personName: null, url: null, industry: topic, location: null },
+        clarifyingQuestion: null,
+      };
+    }
+    // Pure "find companies" with no topic — ask what they are looking for
+    return {
+      intent: 'clarify',
+      persona: 'navigator',
+      confidence: 0.85,
+      reasoning: 'Discovery verb with no topic after cleaning',
+      extractedEntities: { companyName: null, personName: null, url: null, industry: null, location: null },
+      clarifyingQuestion: 'Happy to find companies for you! Which industry, space or region should I look at — e.g. "find me marketing automation companies" or "show me fintech startups in Berlin"?',
+    };
+  }
+
   // Company suffixes - if the LAST word matches one of these, it is a company.
   const COMPANY_SUFFIX_RE = /\b(?:inc|corp|corporation|ltd|limited|gmbh|sa|llc|co|company|ag|plc|pty|pvt|bv|nv|oy|ab|as|sarl)\.?(?:\s|$)/i;
   const hasCompanySuffix = COMPANY_SUFFIX_RE.test(strippedMsg);
