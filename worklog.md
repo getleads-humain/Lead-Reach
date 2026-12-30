@@ -2016,3 +2016,24 @@ Gates: tsc 191/191, lint 119/119 (ratchet parity).
 **Docs:** `docs/blood-browser-integration.md` + `docs/agent-deck-integration.md` runbooks; README "Platform Superpowers" section + TOC entry.
 
 **Verification (`scripts/verify-superpowers.cjs`, 16/16 PASS):** wrappers resolve; blood html/markdown/links/extract/screenshot live; adapter (`tsx` + src/lib) resolves binary, `bloodRead` works, SSRF guard refuses private URL before spawn; agent-deck launch → session send → session output round-trip → cleanup; browser-service `POST /blood` 200 via live service. Ratchets: tsc 191/191, eslint 119/119. browser-service tsc clean. Secret scan: upstream fixtures are already `[REDACTED:*]` placeholders + split PEM header strings (no real secrets; nothing to neutralize).
+
+## 2026-12-30 (cont.) — Six core tools audit: Dashboard / Prospect Discovery / ICP Builder / Campaigns / Leads / Agents
+
+**Task:** verify every tool works perfectly standalone (all corners) and together (information flowing both ways).
+
+**Audit infrastructure (kept as regression suites):**
+- `scripts/verify-six-tools.cjs` (Playwright) — real login → all six views via sidebar → per-view console errors, failed requests, content anchors; dumps browser cookies.
+- `scripts/audit-six-tools.py` + `scripts/flow-test-six-tools.py` — authenticated API probes + cross-tool functional flows (uses the correct supabase-ssr cookie from the browser context).
+
+**Results — all green:**
+- **Browser:** all six views render with live data (10-14k chars each), 0 console errors, 0 failed API calls per view; login → /app → onboarding-complete path verified end-to-end.
+- **APIs (authenticated):** dashboard/stats, agents, campaigns, proactive-insights, prospect-discovery/{health,sessions}, icp, identity, leads, lead-intelligence, workforce, tokens, auth/profile — all 200 with healthy payloads.
+- **Cross-tool flows (20/20 PASS):** ICP save→list→score-against-real-lead→delete; campaign create→pipeline-status-batch→with-leads detail→delete; leads↔campaigns linkage (32/32 leads linked); campaign detail returns its 10-12 leads (10/10/12 across the 3 campaigns); dashboard stats exactly consistent with actual data (totalCampaigns 3=3, totalLeads 32=32, activeAgents 15=15); workforce list/detail/tasks/goals/health; discovery health=healthy; AI activation engine live (lead.ai-next-action returned a real LLM recommendation).
+
+**Fixed — 1 real bug:** `AgentInfrastructureInit` mounted in the ROOT layout fired its `POST /api/agent-infrastructure` bootstrap on public marketing pages too; the auth proxy bounced it to /login (browser console 405), and because fetch() resolves on the redirect response, the sessionStorage "initialized" flag latched on FAILED initialization — silently skipping the agent-registry bootstrap for the whole browser session. Fix: initialize only on authenticated app surfaces (path guard) and latch the flag only on `res.ok` so failures retry on the next app navigation. Verified: 405 gone, `POST /api/agent-infrastructure {initialize}` → 200 with healthy registry (8/8 profiles).
+
+**Notes (verified as by-design, not bugs):** the public-API whitelist in `supabase-middleware.ts` intentionally exposes `/api/workforce`, `/api/tokens`, `/api/campaigns/`, `/api/leads/`, `/api/prospect-discovery/`, `/api/identity`, `/api/knowledge/` for platform-wide AI activation (documented in-code); campaign↔ICP linkage is on-demand scoring (`POST /api/icp {action:'score'}`), not a schema relation; ICP library being empty is data state (create flow verified working); the React dev-mode `use()` suspension warning and in-flight fetch ERR_ABORTED on view unmount are pre-existing and benign.
+
+**Environment note:** shell utilities (sed/rg/cat/grep) read a stale FUSE/overlay cache layer for files last written by node processes — point-in-time reads of such files diverge between utility processes and node/python/git. Verified via GitHub origin (raw.githubusercontent.com) that the canonical `src/app/app/page.tsx` is intact; tsc (191/191) and the running dev server were never affected.
+
+Gates: tsc 191/191, lint 119/119 (ratchet parity); flow tests 20/20; browser audit clean.
