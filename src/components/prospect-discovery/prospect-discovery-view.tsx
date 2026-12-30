@@ -1063,23 +1063,38 @@ export function ProspectDiscoveryView() {
     criteria: Record<string, unknown> | string;
   }>>([]);
   const [pinnedIcpId, setPinnedIcpId] = useState<string>('');
+  // True once the mount-effect has restored the saved pin — the persist
+  // effect below must NOT run before that, or it would write '' over the
+  // stored value before the restore reads it (which silently un-pinned the
+  // ICP after every "Prospect with ICP" navigation).
+  const pinnedIcpLoaded = useRef(false);
 
   // Load saved ICP profiles once; restore the pinned selection from a
   // previous session (localStorage — survives view switches, not reboots).
+  // All setStates run after the first await (async context) to avoid the
+  // cascading-render lint rule for synchronous setState in effects.
   useEffect(() => {
     let cancelled = false;
     (async () => {
       try {
         const res = await fetch('/api/icp');
-        if (!res.ok) return;
-        const data = await res.json();
-        if (!cancelled && Array.isArray(data.profiles)) setIcpProfiles(data.profiles);
+        if (res.ok) {
+          const data = await res.json();
+          if (!cancelled && Array.isArray(data.profiles)) setIcpProfiles(data.profiles);
+        }
       } catch { /* ICP integration is optional — discovery works without it */ }
+      try {
+        const saved = window.localStorage.getItem('pd-pinned-icp');
+        if (saved && !cancelled) setPinnedIcpId(saved);
+      } catch { /* private mode */ }
+      if (!cancelled) pinnedIcpLoaded.current = true;
     })();
-    try { const saved = window.localStorage.getItem('pd-pinned-icp'); if (saved) setPinnedIcpId(saved); } catch { /* private mode */ }
     return () => { cancelled = true; };
   }, []);
   useEffect(() => {
+    // Persist the user's pin choice — but only AFTER the saved pin has been
+    // restored (see pinnedIcpLoaded), never on mount.
+    if (!pinnedIcpLoaded.current) return;
     try { window.localStorage.setItem('pd-pinned-icp', pinnedIcpId); } catch { /* private mode */ }
   }, [pinnedIcpId]);
 
@@ -1669,7 +1684,7 @@ export function ProspectDiscoveryView() {
               <Target className="h-3 w-3 text-violet-400" />
               <select
                 value={pinnedIcpId}
-                onChange={(e) => setPinnedIcpId(e.target.value)}
+                onChange={(e) => { pinnedIcpLoaded.current = true; setPinnedIcpId(e.target.value); }}
                 className="bg-transparent text-[10px] font-medium text-foreground outline-none cursor-pointer max-w-[170px]"
               >
                 <option value="" className="bg-card text-foreground">No scoring ICP</option>

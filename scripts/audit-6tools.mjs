@@ -49,7 +49,10 @@ async function main() {
       record('Discovery', 'GET sessions', s.status === 200 && Array.isArray(sj), `status=${s.status} sessions=${Array.isArray(sj) ? sj.length : '?'}`);
 
       const c = await req('POST', '/api/prospect-discovery/chat', {
-        message: 'Find me B2B SaaS companies in the marketing automation space',
+        // Single-company query so the pipeline produces prospectData (a
+        // category query like "find me marketing automation companies" now
+        // correctly routes to analyze_market and returns marketData instead).
+        message: 'Research ActiveCampaign as a prospect',
         userId: USER_ID,
       }, 240_000);
       const m = c.json?.message;

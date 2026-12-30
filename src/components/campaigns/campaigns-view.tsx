@@ -95,6 +95,113 @@ const PIPELINE_STAGES = [
 // Component
 // ============================================================
 
+// ── ICP prefill mappers ─────────────────────────────────────────
+// The create dialog's Industry/Location/Company Size selects draw from
+// FIXED option lists (INDUSTRIES / LOCATIONS / COMPANY_SIZES), while ICP
+// profiles store free-form values ("SaaS", "United States", "150").
+// These mappers translate ICP values onto a valid option when one exists
+// (empty string = leave the field for the user to pick — the full criteria
+// still travel in the description and search keywords).
+
+/** Free-form ICP industries that don't literally appear in INDUSTRIES. */
+const INDUSTRY_SYNONYMS: Record<string, string> = {
+  saas: 'Technology',
+  software: 'Technology',
+  'software as a service': 'Technology',
+  ai: 'Technology',
+  'artificial intelligence': 'Technology',
+  'machine learning': 'Technology',
+  cybersecurity: 'Technology',
+  cloud: 'Technology',
+  it: 'Technology',
+  fintech: 'Finance',
+  'financial technology': 'Finance',
+  'financial services': 'Finance',
+  adtech: 'Marketing',
+  martech: 'Marketing',
+  'marketing technology': 'Marketing',
+  edtech: 'Education',
+  healthtech: 'Healthcare',
+  biotech: 'Biotechnology',
+  ecommerce: 'Retail',
+  'e-commerce': 'Retail',
+};
+
+/** Map an ICP industry to a valid INDUSTRIES option (exact → synonym → contains). */
+function matchIndustry(values: string[] | undefined): string {
+  for (const v of values || []) {
+    const vLow = v.trim().toLowerCase();
+    if (!vLow) continue;
+    const exact = INDUSTRIES.find((o) => o.toLowerCase() === vLow);
+    if (exact) return exact;
+    const synonym = INDUSTRY_SYNONYMS[vLow];
+    if (synonym && INDUSTRIES.includes(synonym)) return synonym;
+    const partial = INDUSTRIES.find(
+      (o) => o.toLowerCase().includes(vLow) || vLow.includes(o.toLowerCase()),
+    );
+    if (partial) return partial;
+  }
+  return '';
+}
+
+/** Country/city names from an ICP mapped onto the closest LOCATIONS option. */
+const COUNTRY_TO_LOCATION: Record<string, string> = {
+  'united states': 'New York, USA',
+  usa: 'New York, USA',
+  us: 'New York, USA',
+  'united kingdom': 'London, UK',
+  uk: 'London, UK',
+  england: 'London, UK',
+  germany: 'Berlin, Germany',
+  france: 'Paris, France',
+  japan: 'Tokyo, Japan',
+  singapore: 'Singapore',
+  canada: 'Toronto, Canada',
+  australia: 'Sydney, Australia',
+  india: 'Mumbai, India',
+  netherlands: 'Amsterdam, Netherlands',
+  sweden: 'Stockholm, Sweden',
+  switzerland: 'Zurich, Switzerland',
+  brazil: 'São Paulo, Brazil',
+  'hong kong': 'Hong Kong',
+  uae: 'Dubai, UAE',
+  'united arab emirates': 'Dubai, UAE',
+};
+
+/** Map an ICP location to a valid LOCATIONS option. */
+function matchLocation(values: string[] | undefined): string {
+  for (const v of values || []) {
+    const vLow = v.trim().toLowerCase();
+    if (!vLow) continue;
+    const country = COUNTRY_TO_LOCATION[vLow];
+    if (country) return country;
+    const exact = LOCATIONS.find((o) => o.toLowerCase() === vLow);
+    if (exact) return exact;
+    const partial = LOCATIONS.find(
+      (o) => o.toLowerCase().includes(vLow) || vLow.includes(o.toLowerCase()),
+    );
+    if (partial) return partial;
+  }
+  return '';
+}
+
+/** Bucket an ICP size ("150", "50-200") into a valid COMPANY_SIZES option. */
+function matchCompanySize(values: string[] | undefined): string {
+  for (const v of values || []) {
+    const m = String(v).match(/(\d+)/);
+    if (!m) continue;
+    const n = parseInt(m[1], 10);
+    for (const r of COMPANY_SIZES) {
+      const bounds = r.split('-').map(Number);
+      if (bounds.length === 2 && Number.isFinite(bounds[0]) && Number.isFinite(bounds[1])) {
+        if (n >= bounds[0] && n <= bounds[1]) return r;
+      }
+    }
+    if (n >= 5000) return '5000+';
+  }
+  return '';
+}
+
 export function CampaignsView() {
   const {
     setActiveView,
@@ -140,26 +247,29 @@ export function CampaignsView() {
   // When the ICP Builder's "Use in Campaign" button navigates here, it
   // stores the profile's criteria as icpPrefill. Open the create dialog
   // pre-populated from them (industry, locations, sizes, tech keywords),
-  // then clear the prefill so it is single-use.
+  // then clear the prefill so it is single-use. Deferred by one tick so
+  // the setStates are asynchronous (no cascading-render risk).
   useEffect(() => {
     if (!icpPrefill) return;
-    setFormName(icpPrefill.name ? `${icpPrefill.name} Campaign` : '');
-    setFormIndustry((icpPrefill.industries || []).join(', '));
-    setFormLocation((icpPrefill.locations || []).join(', '));
-    setFormSize((icpPrefill.companySizes || []).slice(0, 1).join(''));
-    setFormKeywords(
-      [...(icpPrefill.tech || []), ...(icpPrefill.industries || [])].slice(0, 8).join(' '),
-    );
-    setFormDesc(
-      `Targeting based on ICP "${icpPrefill.name}": ` +
-        `${(icpPrefill.industries || []).join(', ') || 'any industry'}` +
-        `${(icpPrefill.locations || []).length ? ` in ${(icpPrefill.locations || []).join(', ')}` : ''}` +
-        `${(icpPrefill.companySizes || []).length ? `, size ${(icpPrefill.companySizes || []).join('/')}` : ''}.`,
-    );
-    setCreateOpen(true);
-    setIcpPrefill(null);
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- single-use prefill consumption; form setters are stable
-  }, [icpPrefill]);
+    const t = setTimeout(() => {
+      setFormName(icpPrefill.name ? `${icpPrefill.name} Campaign` : '');
+      setFormIndustry(matchIndustry(icpPrefill.industries));
+      setFormLocation(matchLocation(icpPrefill.locations));
+      setFormSize(matchCompanySize(icpPrefill.companySizes));
+      setFormKeywords(
+        [...(icpPrefill.tech || []), ...(icpPrefill.industries || [])].slice(0, 8).join(' '),
+      );
+      setFormDesc(
+        `Targeting based on ICP "${icpPrefill.name}": ` +
+          `${(icpPrefill.industries || []).join(', ') || 'any industry'}` +
+          `${(icpPrefill.locations || []).length ? ` in ${(icpPrefill.locations || []).join(', ')}` : ''}` +
+          `${(icpPrefill.companySizes || []).length ? `, size ${(icpPrefill.companySizes || []).join('/')}` : ''}.`,
+      );
+      setCreateOpen(true);
+      setIcpPrefill(null);
+    }, 0);
+    return () => clearTimeout(t);
+  }, [icpPrefill, setIcpPrefill]);
 
   const generateAIBrief = useCallback(async (campaignId: string) => {
     setAiBriefLoading(true);
