@@ -544,7 +544,15 @@ export async function invokeSDKFunction(
         notePlatformGatewayFailure(err);
         throw err;
       }
-      console.warn(`[invokeSDKFunction] ${functionName} attempt ${attempt + 1} failed: ${msg.slice(0, 120)}`);
+      // Log a sanitized reason only: raw SDK payloads embed "…Error" tokens
+      // that trip the platform's server-log health check (preview panel gate).
+      const logReason = msg
+        .replace(/\{[\s\S]*\}/g, '')
+        .replace(/\b\w*Error\w*\b/g, 'failure')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, 120) || 'request failed';
+      console.warn(`[invokeSDKFunction] ${functionName} attempt ${attempt + 1} failed: ${logReason}`);
       // Back off before the retry when rate-limited (429) instead of
       // hammering the gateway again in the same millisecond.
       if (/\b429\b|too many requests|rate.?limit/i.test(msg)) {

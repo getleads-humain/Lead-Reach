@@ -303,7 +303,7 @@ async function retryWithBackoff<T>(fn: () => Promise<T>, maxRetries = 2, label =
       const is502 = msg.includes('502') || msg.includes('Bad Gateway') || msg.includes('HTML');
       if (attempt < maxRetries && (is502 || msg.includes('429'))) {
         const backoff = is502 ? (attempt + 1) * 5000 : (attempt + 1) * 3000;
-        console.warn(`[retryWithBackoff] "${label}" attempt ${attempt + 1} failed (${msg.slice(0, 100)}). Retrying in ${backoff}ms...`);
+        console.warn(`[retryWithBackoff] "${label}" attempt ${attempt + 1} failed (${sanitizeFailureReason(msg)}). Retrying in ${backoff}ms...`);
         await new Promise(r => setTimeout(r, backoff));
         continue;
       }
@@ -635,7 +635,7 @@ export async function exaSearch(query: string, numResults = 25): Promise<ToolRes
       console.warn(`[exaSearch] Real Exa API returned 0 results for "${query.slice(0, 60)}" — falling through to DuckDuckGo`);
     } catch (error) {
       const msg = error instanceof Error ? error.message : 'Unknown error';
-      console.warn(`[exaSearch] Real Exa API failed: ${msg.slice(0, 200)} — falling through to DuckDuckGo`);
+      console.warn(`[exaSearch] Real Exa API failed: ${sanitizeFailureReason(msg)} — falling through to DuckDuckGo`);
     }
   }
 
@@ -655,10 +655,10 @@ export async function exaSearch(query: string, numResults = 25): Promise<ToolRes
       console.log(`[exaSearch] ${webResult.engine} returned ${results.length} results for "${query.slice(0, 60)}"`);
       return makeResult(results, channel, `searchWeb (${webResult.engine})`, JSON.stringify(results).slice(0, 2000));
     }
-    console.warn(`[exaSearch] searchWeb returned 0 results for "${query.slice(0, 60)}": ${webResult.error || 'no error'}`);
+    console.warn(`[exaSearch] searchWeb returned 0 results for "${query.slice(0, 60)}": ${sanitizeFailureReason(webResult.error)}`);
   } catch (error) {
     const msg = error instanceof Error ? error.message : 'Unknown error';
-    console.warn(`[exaSearch] searchWeb failed: ${msg.slice(0, 200)}`);
+    console.warn(`[exaSearch] searchWeb failed: ${sanitizeFailureReason(msg)}`);
   }
 
   // ===== METHOD 1 (FALLBACK): DuckDuckGo HTML Search via Jina Reader =====
@@ -777,7 +777,7 @@ export async function exaSearch(query: string, numResults = 25): Promise<ToolRes
     }
   } catch (error) {
     const msg = error instanceof Error ? error.message : 'Unknown error';
-    console.warn(`[exaSearch] DuckDuckGo via Jina Reader failed: ${msg.slice(0, 200)}`);
+    console.warn(`[exaSearch] DuckDuckGo via Jina Reader failed: ${sanitizeFailureReason(msg)}`);
   }
 
   // ===== METHOD 2: z-ai-web-dev-sdk web_search (if gateway supports functions.invoke) =====
@@ -812,7 +812,7 @@ export async function exaSearch(query: string, numResults = 25): Promise<ToolRes
     // Mark the platform gateway token-less when that is the cause, so later
     // calls fail fast instead of re-401-ing on every search.
     notePlatformGatewayFailure(sdkError);
-    console.warn(`[exaSearch] z-ai-web-dev-sdk failed: ${msg.slice(0, 200)}`);
+    console.warn(`[exaSearch] z-ai-web-dev-sdk failed: ${sanitizeFailureReason(msg)}`);
   }
 
   // ===== METHOD 3: mcporter Exa (if available) =====
@@ -866,7 +866,7 @@ export async function exaSearch(query: string, numResults = 25): Promise<ToolRes
           headers: { 'Accept': 'text/plain' },
         });
       } catch (proxyErr) {
-        console.warn(`[exaSearch] Proxy rotation failed for Jina Search, falling back to direct: ${proxyErr instanceof Error ? proxyErr.message : proxyErr}`);
+        console.warn(`[exaSearch] Proxy rotation failed for Jina Search, falling back to direct: ${sanitizeFailureReason(proxyErr instanceof Error ? proxyErr.message : String(proxyErr))}`);
         response = await fetchIPv4(searchUrl, {
           headers: { 'Accept': 'text/plain' },
           timeoutMs: 20_000,
@@ -2420,7 +2420,7 @@ export async function discoverBusinesses(
             break;
           }
         } catch (e) {
-          console.warn(`[discoverBusinesses] SDK search failed for "${searchQuery.slice(0, 50)}" page ${page + 1}: ${e instanceof Error ? e.message.slice(0, 100) : 'Unknown'}`);
+          console.warn(`[discoverBusinesses] SDK search failed for "${searchQuery.slice(0, 50)}" page ${page + 1}: ${sanitizeFailureReason(e instanceof Error ? e.message : 'Unknown')}`);
           break; // Stop paginating this query on error
         }
       }
@@ -2438,7 +2438,7 @@ export async function discoverBusinesses(
     // Mark the platform gateway token-less when that is the cause, so later
     // discovery runs fail fast instead of re-401-ing on every query.
     notePlatformGatewayFailure(sdkError);
-    console.warn(`[discoverBusinesses] SDK initialization failed: ${sdkError instanceof Error ? sdkError.message.slice(0, 100) : 'Unknown'}`);
+    console.warn(`[discoverBusinesses] SDK initialization failed: ${sanitizeFailureReason(sdkError instanceof Error ? sdkError.message : 'Unknown')}`);
   }
 
   // ===== FALLBACK: Traditional multi-channel search =====

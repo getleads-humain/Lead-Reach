@@ -88,16 +88,16 @@ const VIEWS = [
       switched = true;
     } else {
       // fallback: set the zustand store via localStorage rehydrate
-      await page.evaluate((key) => {
+      await page.evaluate(({ key, view }) => {
         const raw = localStorage.getItem(key);
         if (raw) {
           const s = JSON.parse(raw);
-          s.state.activeView = arguments[1];
+          s.state.activeView = view;
           localStorage.setItem(key, JSON.stringify(s));
         } else {
-          localStorage.setItem(key, JSON.stringify({ state: { activeView: arguments[1] }, version: 0 }));
+          localStorage.setItem(key, JSON.stringify({ state: { activeView: view }, version: 0 }));
         }
-      }, 'leadreach-store', v.key);
+      }, { key: 'leadreach-store', view: v.key });
       await page.reload({ waitUntil: 'networkidle', timeout: 45000 });
       switched = true;
     }
